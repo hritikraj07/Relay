@@ -1,10 +1,12 @@
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
 import dotenv from "dotenv";
 
 dotenv.config();
 
 const projectRoot = process.cwd();
+const runtimeBaseDir = process.env.VERCEL ? os.tmpdir() : projectRoot;
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
@@ -15,8 +17,8 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 export const config = {
   port: parsePositiveInt(process.env.PORT, 3001),
   nodeEnv: process.env.NODE_ENV || "development",
-  tempDir: path.resolve(projectRoot, process.env.TEMP_DIR || ".tmp-media"),
-  dataDir: path.resolve(projectRoot, process.env.DATA_DIR || ".data"),
+  tempDir: path.resolve(runtimeBaseDir, process.env.TEMP_DIR || ".tmp-media"),
+  dataDir: path.resolve(runtimeBaseDir, process.env.DATA_DIR || ".data"),
   cleanupTtlMinutes: parsePositiveInt(process.env.TEMP_CLEANUP_TTL_MINUTES, 60),
   maxFileSizeBytes: parsePositiveInt(process.env.MAX_FILE_SIZE_MB, 2048) * 1024 * 1024,
   maxDurationSeconds: parsePositiveInt(process.env.MAX_DURATION_SECONDS, 10800),

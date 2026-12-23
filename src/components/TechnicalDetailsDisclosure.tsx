@@ -29,6 +29,9 @@ const METHOD_STATUS_LABELS: Record<
   missing_credentials: { label: "Not configured", variant: "neutral" },
   not_found: { label: "Not matched", variant: "neutral" },
   not_applicable: { label: "Skipped", variant: "neutral" },
+  tool_unavailable: { label: "Tool missing", variant: "warning" },
+  rate_limited: { label: "Rate limited", variant: "warning" },
+  failed: { label: "Failed", variant: "warning" },
 };
 
 export function filterValidMethodAttempts(

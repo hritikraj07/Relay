@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -27,6 +28,32 @@ export function createApp() {
   app.use(cors({ origin: true }));
   app.use(express.json({ limit: "64kb" }));
 
+  if (config.workerAuthToken) {
+    const expectedToken = Buffer.from(config.workerAuthToken, "utf8");
+    app.use("/api", (req, res, next) => {
+      if (req.path === "/health") {
+        next();
+        return;
+      }
+      const provided = req.header("x-worker-token") || "";
+      const providedBuf = Buffer.from(provided, "utf8");
+      if (
+        providedBuf.length !== expectedToken.length ||
+        !crypto.timingSafeEqual(providedBuf, expectedToken)
+      ) {
+        res.status(401).json({
+          ok: false,
+          error: {
+            code: "UNAUTHORIZED",
+            message: "Missing or invalid worker authentication token.",
+          },
+        });
+        return;
+      }
+      next();
+    });
+  }
+
   app.use("/api", apiRouter);
 
   const distDir = path.resolve(process.cwd(), "dist");
@@ -47,7 +74,7 @@ const isDirectEntry =
 if (isDirectEntry) {
   const app = createApp();
   startCleanupScheduler();
-  app.listen(config.port, "127.0.0.1", () => {
-    logger.info(`API server listening on http://127.0.0.1:${config.port}`);
+  app.listen(config.port, config.host, () => {
+    logger.info(`API server listening on http://${config.host}:${config.port}`);
   });
 }

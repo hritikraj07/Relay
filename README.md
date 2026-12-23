@@ -68,6 +68,17 @@ npm run build
 npm start
 ```
 
+### Vercel + Containerized Worker Deployment
+
+Vercel Serverless Functions do not bundle `yt-dlp`, `gallery-dl`, `ffmpeg`, `ffprobe`, or persistent disk storage. For production:
+
+1. **Deploy the Worker Container** (`Dockerfile` in the repo root) to a container host (e.g. Railway, Fly.io, Render, or a VPS with Docker):
+   - Includes Node.js 22, Python 3, `yt-dlp`, `gallery-dl`, `ffmpeg`, and `ffprobe`.
+   - Set `WORKER_AUTH_TOKEN` to a strong random secret and mount persistent storage at `/data`.
+2. **Configure Vercel Environment Variables**:
+   - `WORKER_URL`: Public HTTPS URL of your deployed worker (e.g. `https://relay-worker.example.com`)
+   - `WORKER_AUTH_TOKEN`: Same shared secret configured on the worker (never exposed to browsers; injected server-side by `api/index.ts`).
+
 ### Typecheck, Lint & Test
 
 ```bash

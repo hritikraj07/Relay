@@ -16,7 +16,17 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 
 export const config = {
   port: parsePositiveInt(process.env.PORT, 3001),
+  host: (
+    process.env.HOST ||
+    (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1")
+  ).trim(),
   nodeEnv: process.env.NODE_ENV || "development",
+  workerUrl: (process.env.WORKER_URL || "").trim().replace(/\/+$/, ""),
+  workerAuthToken: (process.env.WORKER_AUTH_TOKEN || "").trim(),
+  ytdlpPath: (process.env.YTDLP_PATH || "").trim(),
+  galleryDlPath: (process.env.GALLERY_DL_PATH || "").trim(),
+  ffmpegPath: (process.env.FFMPEG_PATH || "").trim(),
+  ffprobePath: (process.env.FFPROBE_PATH || "").trim(),
   tempDir: path.resolve(runtimeBaseDir, process.env.TEMP_DIR || ".tmp-media"),
   dataDir: path.resolve(runtimeBaseDir, process.env.DATA_DIR || ".data"),
   cleanupTtlMinutes: parsePositiveInt(process.env.TEMP_CLEANUP_TTL_MINUTES, 60),

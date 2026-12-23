@@ -20,7 +20,7 @@ import { instagramAuth } from "../services/instagramAuth.js";
 import { jobStore, type StoredJobRecord } from "../services/jobStore.js";
 import { AppError, isAppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
-import { runSafeBinary } from "../utils/mediaTools.js";
+import { isBinaryMissingError, runSafeBinary } from "../utils/mediaTools.js";
 import type {
   MediaProvider,
   PrepareDownloadParams,
@@ -443,7 +443,7 @@ async function tryInspectWithGalleryDl(
       throw err;
     }
     const msg = err instanceof Error ? err.message : "gallery-dl failed";
-    if (/could not be started|ENOENT/i.test(msg)) {
+    if (isBinaryMissingError(err)) {
       return {
         status: "not_installed",
         detail: "gallery-dl is not installed in this environment.",
@@ -1033,15 +1033,25 @@ export const instagramProvider: MediaProvider = {
       ytDlpError = isAppError(err)
         ? err
         : new AppError("PROCESSING_FAILED", summarizeExtractorError(err, "yt-dlp extraction failed."), 502, this.capability);
+      const ytDlpStatus: RetrievalMethodAttempt["status"] = isBinaryMissingError(ytDlpError)
+        ? "tool_unavailable"
+        : ytDlpError.code === "AUTH_REQUIRED" || ytDlpError.code === "AUTHENTICATION_REQUIRED"
+          ? "requires_authentication"
+          : ytDlpError.code === "RATE_LIMITED"
+            ? "rate_limited"
+            : ytDlpError.code === "MEDIA_UNAVAILABLE"
+              ? "not_found"
+              : ytDlpError.code === "PROCESSING_FAILED" ||
+                  ytDlpError.code === "TIMEOUT" ||
+                  ytDlpError.code === "NETWORK_TIMEOUT" ||
+                  ytDlpError.code === "NETWORK_ERROR" ||
+                  ytDlpError.code === "PROVIDER_UNAVAILABLE"
+                ? "failed"
+                : "access_restricted";
       attemptedMethods.push({
         method: "yt_dlp_web",
         label: "yt-dlp (Public Instagram Extractor)",
-        status:
-          ytDlpError.code === "AUTH_REQUIRED" || ytDlpError.code === "AUTHENTICATION_REQUIRED"
-            ? "requires_authentication"
-            : ytDlpError.code === "MEDIA_UNAVAILABLE"
-              ? "not_found"
-              : "access_restricted",
+        status: ytDlpStatus,
         detail: ytDlpError.message,
       });
     }
@@ -1147,8 +1157,12 @@ export const instagramProvider: MediaProvider = {
           : galleryOutcome.status === "not_found"
             ? "not_found"
             : galleryOutcome.status === "not_installed"
-              ? "not_applicable"
-              : "access_restricted",
+              ? "tool_unavailable"
+              : galleryOutcome.status === "rate_limited"
+                ? "rate_limited"
+                : galleryOutcome.status === "failed"
+                  ? "failed"
+                  : "access_restricted",
       detail: galleryOutcome.detail,
     });
 
@@ -1270,6 +1284,19 @@ export const instagramProvider: MediaProvider = {
       throw new AppError("NETWORK_TIMEOUT", reason, 504, this.capability, {
         resolution: ref,
         capabilityStatus: buildCapabilityStatus(ref, {
+          attemptedMethods,
+          reason,
+        }),
+      });
+    }
+
+    if (isBinaryMissingError(ytDlpError) && galleryOutcome.status === "not_installed") {
+      const reason =
+        "Media extractor binaries (yt-dlp and gallery-dl) are not installed in this runtime environment. Deploy the containerized worker and configure WORKER_URL.";
+      throw new AppError("EXTRACTOR_UNAVAILABLE", reason, 503, this.capability, {
+        resolution: ref,
+        capabilityStatus: buildCapabilityStatus(ref, {
+          accessRestricted: false,
           attemptedMethods,
           reason,
         }),

@@ -202,6 +202,8 @@ export type ApiErrorCode =
   | "FILE_EXPIRED"
   | "MEDIA_UNAVAILABLE"
   | "PROVIDER_UNAVAILABLE"
+  | "BINARY_UNAVAILABLE"
+  | "EXTRACTOR_UNAVAILABLE"
   | "PROCESSING_FAILED"
   | "BAD_REQUEST"
   | "INSTAGRAM_AUTH_REQUIRED"
@@ -250,7 +252,10 @@ export interface RetrievalMethodAttempt {
     | "access_restricted"
     | "not_applicable"
     | "missing_credentials"
-    | "not_found";
+    | "not_found"
+    | "tool_unavailable"
+    | "rate_limited"
+    | "failed";
   detail: string;
   missingCredentials?: string[];
 }
@@ -335,9 +340,10 @@ export interface UserPreferences {
 }
 
 export interface BinaryToolHealth {
-  name: "yt-dlp" | "ffmpeg" | "ffprobe";
+  name: "yt-dlp" | "gallery-dl" | "ffmpeg" | "ffprobe";
   available: boolean;
   version: string | null;
+  resolvedPath?: string | null;
   error: string | null;
 }
 
@@ -393,6 +399,7 @@ export interface SystemHealthReport {
   };
   tools: {
     ytDlp: BinaryToolHealth;
+    galleryDl: BinaryToolHealth;
     ffmpeg: BinaryToolHealth;
     ffprobe: BinaryToolHealth;
   };

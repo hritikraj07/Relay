@@ -1,5 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { AppError } from "./errors.js";
+import fs from "node:fs";
+import path from "node:path";
+import { config } from "../config/env.js";
+import { AppError, isAppError } from "./errors.js";
+
+export type MediaBinaryName = "yt-dlp" | "ffmpeg" | "ffprobe" | "gallery-dl";
 
 export interface RunToolOptions {
   timeoutMs: number;
@@ -15,6 +20,88 @@ export interface RunToolResult {
   exitCode: number;
 }
 
+const COMMON_UNIX_BIN_DIRS = [
+  "/usr/local/bin",
+  "/usr/bin",
+  "/opt/homebrew/bin",
+  "/home/linuxbrew/.linuxbrew/bin",
+];
+
+function getConfiguredBinaryPath(binary: MediaBinaryName): string {
+  switch (binary) {
+    case "yt-dlp":
+      return config.ytdlpPath;
+    case "gallery-dl":
+      return config.galleryDlPath;
+    case "ffmpeg":
+      return config.ffmpegPath;
+    case "ffprobe":
+      return config.ffprobePath;
+  }
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (process.platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves a media binary path from explicit env configuration, common Unix
+ * install locations, or falls back to the bare binary name on PATH.
+ */
+export function resolveBinaryPath(binary: MediaBinaryName): {
+  command: string;
+  resolvedPath: string | null;
+} {
+  const configured = getConfiguredBinaryPath(binary);
+  if (configured) {
+    const abs = path.isAbsolute(configured) ? configured : path.resolve(configured);
+    if (isExecutableFile(abs)) {
+      return { command: abs, resolvedPath: abs };
+    }
+    return { command: configured, resolvedPath: null };
+  }
+
+  if (process.platform !== "win32") {
+    for (const dir of COMMON_UNIX_BIN_DIRS) {
+      const candidate = path.join(dir, binary);
+      if (isExecutableFile(candidate)) {
+        return { command: candidate, resolvedPath: candidate };
+      }
+    }
+  }
+
+  const pathEntries = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const extensions =
+    process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of pathEntries) {
+    for (const ext of extensions) {
+      const candidate = path.join(dir, `${binary}${ext}`);
+      if (isExecutableFile(candidate)) {
+        return { command: candidate, resolvedPath: candidate };
+      }
+    }
+  }
+
+  return { command: binary, resolvedPath: null };
+}
+
+export function isBinaryMissingError(err: unknown): boolean {
+  if (isAppError(err) && err.code === "BINARY_UNAVAILABLE") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : "";
+  return /ENOENT|not installed|could not be started/i.test(msg);
+}
+
 function terminateProcessTree(child: ChildProcess): void {
   if (!child.pid || child.killed) return;
   if (process.platform === "win32") {
@@ -28,12 +115,14 @@ function terminateProcessTree(child: ChildProcess): void {
 }
 
 export function runSafeBinary(
-  binary: "yt-dlp" | "ffmpeg" | "ffprobe" | "gallery-dl",
+  binary: MediaBinaryName,
   args: string[],
   options: RunToolOptions
 ): Promise<RunToolResult> {
+  const { command } = resolveBinaryPath(binary);
+
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, {
+    const child = spawn(command, args, {
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -103,6 +192,17 @@ export function runSafeBinary(
     child.on("error", (err) => {
       clearTimeout(timer);
       if (options.signal) options.signal.removeEventListener("abort", onAbort);
+      const errno = (err as NodeJS.ErrnoException).code;
+      if (errno === "ENOENT") {
+        reject(
+          new AppError(
+            "BINARY_UNAVAILABLE",
+            `Required media tool (${binary}) is not installed in this environment (spawn ${command} ENOENT).`,
+            503
+          )
+        );
+        return;
+      }
       reject(
         new AppError(
           "PROCESSING_FAILED",

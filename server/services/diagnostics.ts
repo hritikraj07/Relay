@@ -13,22 +13,24 @@ import { config } from "../config/env.js";
 import { getAllProviderCapabilities, getProviderById } from "../providers/registry.js";
 import { safeFetch } from "../security/ssrf.js";
 import { AppError } from "../utils/errors.js";
-import { runSafeBinary } from "../utils/mediaTools.js";
+import { resolveBinaryPath, runSafeBinary, type MediaBinaryName } from "../utils/mediaTools.js";
 import { getStorageInfo } from "./cleanup.js";
 import { instagramAuth } from "./instagramAuth.js";
 
-async function checkBinary(name: "yt-dlp" | "ffmpeg" | "ffprobe"): Promise<BinaryToolHealth> {
+async function checkBinary(name: MediaBinaryName): Promise<BinaryToolHealth> {
+  const { resolvedPath } = resolveBinaryPath(name);
   try {
-    const args = [name === "yt-dlp" ? "--version" : "-version"];
+    const args = [name === "yt-dlp" || name === "gallery-dl" ? "--version" : "-version"];
     const res = await runSafeBinary(name, args, { timeoutMs: 5000 });
     const firstLine = res.stdout.split(/\r?\n/)[0]?.trim() || null;
     if (res.exitCode === 0 && firstLine) {
-      return { name, available: true, version: firstLine, error: null };
+      return { name, available: true, version: firstLine, resolvedPath, error: null };
     }
     return {
       name,
       available: false,
       version: null,
+      resolvedPath,
       error: res.stderr.trim() || `${name} exited with status ${res.exitCode}`,
     };
   } catch (err) {
@@ -36,6 +38,7 @@ async function checkBinary(name: "yt-dlp" | "ffmpeg" | "ffprobe"): Promise<Binar
       name,
       available: false,
       version: null,
+      resolvedPath,
       error: err instanceof Error ? err.message : `Could not execute ${name}`,
     };
   }
@@ -55,8 +58,9 @@ async function checkDirWritable(dirPath: string): Promise<boolean> {
 }
 
 export async function getSystemHealthReport(): Promise<SystemHealthReport> {
-  const [ytDlp, ffmpeg, ffprobe, tempDirWritable, dataDirWritable, storageInfo] = await Promise.all([
+  const [ytDlp, galleryDl, ffmpeg, ffprobe, tempDirWritable, dataDirWritable, storageInfo] = await Promise.all([
     checkBinary("yt-dlp"),
+    checkBinary("gallery-dl"),
     checkBinary("ffmpeg"),
     checkBinary("ffprobe"),
     checkDirWritable(config.tempDir),
@@ -69,14 +73,14 @@ export async function getSystemHealthReport(): Promise<SystemHealthReport> {
   const restrictedProviders = capabilities.length - permittedProviders;
 
   return {
-    ok: tempDirWritable && dataDirWritable && ytDlp.available && ffmpeg.available && ffprobe.available,
+    ok: tempDirWritable && dataDirWritable && ytDlp.available && galleryDl.available && ffmpeg.available && ffprobe.available,
     checkedAt: new Date().toISOString(),
     backend: {
       ok: true,
       nodeVersion: process.version,
       uptimeSeconds: Math.max(0, Math.round(process.uptime())),
     },
-    tools: { ytDlp, ffmpeg, ffprobe },
+    tools: { ytDlp, galleryDl, ffmpeg, ffprobe },
     storage: {
       tempDirWritable,
       dataDirWritable,
@@ -98,8 +102,9 @@ export async function getSystemHealthReport(): Promise<SystemHealthReport> {
 }
 
 export async function getProviderDiagnostics(): Promise<ProviderDiagnosticReport[]> {
-  const [ytDlp, ffmpeg, ffprobe] = await Promise.all([
+  const [ytDlp, galleryDl, ffmpeg, ffprobe] = await Promise.all([
     checkBinary("yt-dlp"),
+    checkBinary("gallery-dl"),
     checkBinary("ffmpeg"),
     checkBinary("ffprobe"),
   ]);
@@ -318,6 +323,8 @@ export async function getProviderDiagnostics(): Promise<ProviderDiagnosticReport
       backendAvailable: true,
       status: igStatus.connected || igStatus.metaOembedConfigured ? "partial_needs_config" : "partial_needs_config",
       requiredDependencies: [
+        { name: "yt-dlp (Public Instagram Extractor)", available: ytDlp.available },
+        { name: "gallery-dl (Fallback Carousel/Photo Extractor)", available: galleryDl.available },
         { name: "FFprobe (Data Export & CDN probing)", available: ffprobe.available },
         { name: "FFmpeg (audio extraction)", available: ffmpeg.available },
       ],
@@ -354,7 +361,9 @@ export async function getProviderDiagnostics(): Promise<ProviderDiagnosticReport
         audioExtraction: ffmpeg.available,
       },
       unavailableReasons: [
-        "Arbitrary third-party public Instagram URLs are restricted by Meta and cannot be downloaded.",
+        ...(!ytDlp.available ? ["yt-dlp binary is not installed in this runtime environment."] : []),
+        ...(!galleryDl.available ? ["gallery-dl binary is not installed in this runtime environment."] : []),
+        "Arbitrary third-party public Instagram URLs may be restricted by Meta if unauthenticated extraction is blocked or rate-limited.",
         "API downloading applies only to connected Business/Creator accounts for their own media, direct authorized CDN URLs, and imported Data Export files.",
       ],
       setupInstructions:

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <style>
+    .frame { stroke: #171717; fill: #FFFFFF; }
+    .arrow { stroke: #171717; }
+    @media (prefers-color-scheme: dark) {
+      .frame { stroke: #EDEDEF; fill: #18181B; }
+      .arrow { stroke: #EDEDEF; }
+    }
+  </style>
+  <rect class="frame" x="2.5" y="2.5" width="19" height="19" rx="4" stroke-width="1.8" />
+  <path class="arrow" d="M12 7V14.5M12 14.5L8.5 11M12 14.5L15.5 11M8 17H16" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -1,0 +1,279 @@
+import type {
+  ApiErrorResponse,
+  DownloadJob,
+  FilenameConvention,
+  InspectUrlResponse,
+  InspectionCapabilityStatus,
+  InstagramAuthStatus,
+  InstagramMediaItem,
+  InstagramUiState,
+  MediaTypeKind,
+  ProviderCapability,
+  ProviderDiagnosticReport,
+  ProviderTestResult,
+  ResolvedMediaReference,
+  ServerStorageInfo,
+  SystemHealthReport,
+} from "@shared/types";
+
+export class ApiClientError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly provider?: ProviderCapability;
+  readonly officialRoute?: { label: string; url: string };
+  readonly instagramState?: InstagramUiState;
+  readonly instagramAuth?: InstagramAuthStatus;
+  readonly resolution?: ResolvedMediaReference;
+  readonly capabilityStatus?: InspectionCapabilityStatus;
+
+  constructor(payload: ApiErrorResponse, status: number) {
+    super(payload.message);
+    this.name = "ApiClientError";
+    this.code = payload.code;
+    this.status = status;
+    this.provider = payload.provider;
+    this.officialRoute = payload.officialRoute;
+    this.instagramState = payload.instagramState;
+    this.instagramAuth = payload.instagramAuth;
+    this.resolution = payload.resolution;
+    this.capabilityStatus = payload.capabilityStatus;
+  }
+}
+
+async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
+  const res = await fetch(input, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...init?.headers,
+    },
+  });
+
+  const data = (await res.json().catch(() => null)) as (T & { ok?: boolean }) | ApiErrorResponse | null;
+  if (!res.ok || !data || ("ok" in data && data.ok === false)) {
+    const errPayload: ApiErrorResponse =
+      data && "code" in data && "message" in data
+        ? (data as ApiErrorResponse)
+        : {
+            ok: false,
+            code: "REQUEST_FAILED",
+            message: "The server could not complete that request.",
+          };
+    throw new ApiClientError(errPayload, res.status);
+  }
+
+  return data as T;
+}
+
+export async function fetchProviders(): Promise<ProviderCapability[]> {
+  const data = await requestJson<{ ok: true; providers: ProviderCapability[] }>("/api/providers");
+  return data.providers;
+}
+
+export async function fetchSystemHealth(): Promise<SystemHealthReport> {
+  const data = await requestJson<{ ok: true; system: SystemHealthReport }>("/api/system/health");
+  return data.system;
+}
+
+export async function fetchProviderDiagnostics(): Promise<ProviderDiagnosticReport[]> {
+  const data = await requestJson<{ ok: true; providers: ProviderDiagnosticReport[] }>(
+    "/api/providers/diagnostics"
+  );
+  return data.providers;
+}
+
+export async function testProviderConnection(providerId: string): Promise<ProviderTestResult> {
+  const data = await requestJson<{ ok: true; result: ProviderTestResult }>(
+    `/api/providers/${encodeURIComponent(providerId)}/test`,
+    { method: "POST" }
+  );
+  return data.result;
+}
+
+export async function inspectUrl(
+  url: string,
+  signal?: AbortSignal
+): Promise<InspectUrlResponse> {
+  return requestJson<InspectUrlResponse>("/api/inspect", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+    signal,
+  });
+}
+
+export async function fetchDownloads(): Promise<DownloadJob[]> {
+  const data = await requestJson<{ ok: true; jobs: DownloadJob[] }>("/api/downloads");
+  return data.jobs;
+}
+
+export async function createDownloadJob(params: {
+  mediaId: string;
+  sourceUrl: string;
+  mediaKind: MediaTypeKind;
+  formatId: string;
+  filenameConvention: FilenameConvention;
+}): Promise<DownloadJob> {
+  const data = await requestJson<{ ok: true; job: DownloadJob }>("/api/downloads", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+  return data.job;
+}
+
+export async function cancelDownload(jobId: string): Promise<DownloadJob> {
+  const data = await requestJson<{ ok: true; job: DownloadJob }>(
+    `/api/downloads/${encodeURIComponent(jobId)}/cancel`,
+    { method: "POST" }
+  );
+  return data.job;
+}
+
+export async function retryDownload(jobId: string): Promise<DownloadJob> {
+  const data = await requestJson<{ ok: true; job: DownloadJob }>(
+    `/api/downloads/${encodeURIComponent(jobId)}/retry`,
+    { method: "POST" }
+  );
+  return data.job;
+}
+
+export async function deleteDownload(jobId: string): Promise<void> {
+  await requestJson<{ ok: true }>(`/api/downloads/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function clearDownloadHistory(): Promise<number> {
+  const data = await requestJson<{ ok: true; removedCount: number }>("/api/downloads", {
+    method: "DELETE",
+  });
+  return data.removedCount;
+}
+
+export async function fetchStorageInfo(): Promise<ServerStorageInfo> {
+  const data = await requestJson<{ ok: true; storage: ServerStorageInfo }>("/api/storage");
+  return data.storage;
+}
+
+export async function updateCleanupTtl(cleanupTtlMinutes: number): Promise<ServerStorageInfo> {
+  const data = await requestJson<{ ok: true; storage: ServerStorageInfo }>("/api/storage/settings", {
+    method: "PATCH",
+    body: JSON.stringify({ cleanupTtlMinutes }),
+  });
+  return data.storage;
+}
+
+export async function purgeServerTempFiles(): Promise<{
+  purgedCount: number;
+  storage: ServerStorageInfo;
+}> {
+  const data = await requestJson<{
+    ok: true;
+    purgedCount: number;
+    storage: ServerStorageInfo;
+  }>("/api/storage/purge", { method: "POST" });
+  return { purgedCount: data.purgedCount, storage: data.storage };
+}
+
+export function getDownloadFileUrl(jobId: string, inline = false): string {
+  const base = `/api/downloads/${encodeURIComponent(jobId)}/file`;
+  return inline ? `${base}?inline=1` : base;
+}
+
+export async function fetchInstagramAuthStatus(): Promise<InstagramAuthStatus> {
+  const data = await requestJson<{ ok: true; auth: InstagramAuthStatus }>(
+    "/api/auth/instagram/status"
+  );
+  return data.auth;
+}
+
+export async function startInstagramOAuth(): Promise<string> {
+  const data = await requestJson<{ ok: true; authorizeUrl: string }>(
+    "/api/auth/instagram/start"
+  );
+  return data.authorizeUrl;
+}
+
+export async function connectInstagramWithToken(
+  accessToken: string
+): Promise<InstagramAuthStatus> {
+  const data = await requestJson<{ ok: true; auth: InstagramAuthStatus }>(
+    "/api/auth/instagram/token",
+    {
+      method: "POST",
+      body: JSON.stringify({ accessToken }),
+    }
+  );
+  return data.auth;
+}
+
+export async function refreshInstagramToken(): Promise<InstagramAuthStatus> {
+  const data = await requestJson<{ ok: true; auth: InstagramAuthStatus }>(
+    "/api/auth/instagram/refresh",
+    { method: "POST" }
+  );
+  return data.auth;
+}
+
+export async function disconnectInstagram(): Promise<InstagramAuthStatus> {
+  const data = await requestJson<{ ok: true; auth: InstagramAuthStatus }>(
+    "/api/auth/instagram/disconnect",
+    { method: "POST" }
+  );
+  return data.auth;
+}
+
+export async function fetchInstagramMedia(): Promise<InstagramMediaItem[]> {
+  const data = await requestJson<{ ok: true; items: InstagramMediaItem[] }>(
+    "/api/instagram/media"
+  );
+  return data.items;
+}
+
+export function importExportedMedia(
+  files: File[],
+  sourceLabel: string,
+  onProgress?: (percent: number) => void,
+  sourceUrl?: string
+): Promise<DownloadJob[]> {
+  return new Promise((resolve, reject) => {
+    const formData = new FormData();
+    formData.append("sourceLabel", sourceLabel);
+    if (sourceUrl && sourceUrl.trim()) {
+      formData.append("sourceUrl", sourceUrl.trim());
+    }
+    for (const file of files) {
+      formData.append("files", file);
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/library/import");
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        onProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText) as
+          | { ok: true; jobs: DownloadJob[] }
+          | ApiErrorResponse;
+        if (xhr.status >= 200 && xhr.status < 300 && "ok" in parsed && parsed.ok) {
+          resolve(parsed.jobs);
+        } else {
+          const errPayload: ApiErrorResponse =
+            parsed && "code" in parsed && "message" in parsed
+              ? (parsed as ApiErrorResponse)
+              : { ok: false, code: "PROCESSING_FAILED", message: "Could not import files." };
+          reject(new ApiClientError(errPayload, xhr.status));
+        }
+      } catch {
+        reject(new Error("Invalid response from import endpoint."));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error("Network error while uploading exported media."));
+    xhr.send(formData);
+  });
+}

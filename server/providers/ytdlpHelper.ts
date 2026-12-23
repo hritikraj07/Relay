@@ -1,0 +1,704 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import type {
+  AudioFormatOption,
+  MediaMetadata,
+  ProviderCapability,
+  ProviderId,
+  VideoFormatOption,
+} from "../../shared/types.js";
+import { config } from "../config/env.js";
+import { AppError } from "../utils/errors.js";
+import { assertSafeExtension } from "../utils/filename.js";
+import { runSafeBinary } from "../utils/mediaTools.js";
+import type { PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
+
+interface YtDlpRawFormat {
+  format_id?: string;
+  ext?: string;
+  vcodec?: string;
+  acodec?: string;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  abr?: number | null;
+  tbr?: number | null;
+  filesize?: number | null;
+  filesize_approx?: number | null;
+  protocol?: string;
+  format_note?: string;
+}
+
+export interface YtDlpInfoJson {
+  id?: string;
+  title?: string;
+  uploader?: string;
+  channel?: string;
+  artist?: string;
+  creator?: string;
+  duration?: number | null;
+  thumbnail?: string | null;
+  webpage_url?: string;
+  is_live?: boolean;
+  drm?: boolean;
+  formats?: YtDlpRawFormat[];
+}
+
+const QUALITY_LABELS: Record<number, string> = {
+  2160: "2160p 4K",
+  1440: "1440p QHD",
+  1080: "1080p Full HD",
+  720: "720p HD",
+  480: "480p",
+  360: "360p",
+  240: "240p",
+  144: "144p",
+};
+
+function normalizeCodecName(raw: string | undefined | null): string | null {
+  if (!raw || raw === "none") return null;
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("avc1") || lower.includes("h264")) return "H.264";
+  if (lower.startsWith("hev1") || lower.startsWith("hvc1") || lower.includes("hevc")) return "H.265";
+  if (lower.startsWith("vp09") || lower.startsWith("vp9")) return "VP9";
+  if (lower.startsWith("av01")) return "AV1";
+  if (lower.startsWith("mp4a")) return "AAC";
+  if (lower.includes("opus")) return "Opus";
+  if (lower.includes("mp3")) return "MP3";
+  if (lower.includes("vorbis")) return "Vorbis";
+  if (lower.includes("flac")) return "FLAC";
+  return raw.split(".")[0].toUpperCase();
+}
+
+function normalizeVideoContainer(ext: string | undefined): VideoFormatOption["container"] {
+  if (ext === "mp4" || ext === "m4v") return "mp4";
+  if (ext === "webm") return "webm";
+  if (ext === "mov") return "mov";
+  return "unknown";
+}
+
+function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError {
+  const lower = stderr.toLowerCase();
+  if (lower.includes("drm")) {
+    return new AppError(
+      "DOWNLOAD_NOT_PERMITTED",
+      "This media is protected by DRM and cannot be downloaded.",
+      403,
+      capability
+    );
+  }
+  if (
+    lower.includes("geo-restricted") ||
+    lower.includes("not available in your country") ||
+    lower.includes("available in your country") ||
+    lower.includes("blocked it in your country") ||
+    lower.includes("copyright")
+  ) {
+    return new AppError(
+      "REGION_RESTRICTED",
+      "This media is restricted in this region or blocked by the rights holder on the source platform.",
+      403,
+      capability
+    );
+  }
+  if (
+    lower.includes("private video") ||
+    lower.includes("this video is private") ||
+    lower.includes("members-only") ||
+    lower.includes("this track is private")
+  ) {
+    return new AppError(
+      "PRIVATE_CONTENT",
+      "This media is marked private or restricted by its creator and cannot be accessed.",
+      403,
+      capability
+    );
+  }
+  if (
+    lower.includes("too many requests") ||
+    lower.includes("http error 429") ||
+    lower.includes("please wait a few minutes") ||
+    lower.includes("rate limit exceeded")
+  ) {
+    return new AppError(
+      "RATE_LIMITED",
+      "The source platform temporarily rate-limited requests. Please wait a few minutes and try again.",
+      429,
+      capability
+    );
+  }
+  if (
+    lower.includes("sign in") ||
+    lower.includes("login") ||
+    lower.includes("cookies") ||
+    lower.includes("age-restricted") ||
+    lower.includes("confirm your age")
+  ) {
+    return new AppError(
+      "AUTH_REQUIRED",
+      "The media requires authentication or age verification on the source platform.",
+      401,
+      capability
+    );
+  }
+  if (
+    lower.includes("http error 500") ||
+    lower.includes("http error 502") ||
+    lower.includes("http error 503") ||
+    lower.includes("service unavailable") ||
+    lower.includes("temporarily unavailable")
+  ) {
+    return new AppError(
+      "PROVIDER_UNAVAILABLE",
+      "The source platform returned a temporary server error. Please try again shortly.",
+      503,
+      capability
+    );
+  }
+  if (lower.includes("timed out") || lower.includes("timeout")) {
+    return new AppError(
+      "NETWORK_TIMEOUT",
+      "The connection timed out while contacting the media source.",
+      504,
+      capability
+    );
+  }
+  if (
+    lower.includes("unable to download webpage") ||
+    lower.includes("getaddrinfo") ||
+    lower.includes("enotfound") ||
+    lower.includes("econnreset") ||
+    lower.includes("econnrefused") ||
+    lower.includes("network")
+  ) {
+    return new AppError(
+      "NETWORK_ERROR",
+      "A network error occurred while reaching the media source. Check your connection and try again.",
+      502,
+      capability
+    );
+  }
+  if (
+    lower.includes("video unavailable") ||
+    lower.includes("not available") ||
+    lower.includes("has been removed") ||
+    lower.includes("does not exist") ||
+    lower.includes("http error 404")
+  ) {
+    return new AppError(
+      "MEDIA_UNAVAILABLE",
+      "This media has been removed or contains no downloadable streams.",
+      404,
+      capability
+    );
+  }
+  return new AppError(
+    "PROCESSING_FAILED",
+    "Could not retrieve media formats from this source. Please verify the link and try again.",
+    502,
+    capability
+  );
+}
+
+export async function inspectWithYtDlp(
+  url: string,
+  capability: ProviderCapability,
+  signal?: AbortSignal
+): Promise<YtDlpInfoJson> {
+  const args = [
+    "--dump-single-json",
+    "--no-playlist",
+    "--no-warnings",
+    "--skip-download",
+    "--js-runtimes",
+    "node",
+    "--socket-timeout",
+    "15",
+    "--",
+    url,
+  ];
+
+  const result = await runSafeBinary("yt-dlp", args, {
+    timeoutMs: config.metadataTimeoutMs,
+    signal,
+  });
+
+  if (result.exitCode !== 0 || !result.stdout.trim()) {
+    throw mapYtDlpError(result.stderr, capability);
+  }
+
+  let parsed: YtDlpInfoJson;
+  try {
+    parsed = JSON.parse(result.stdout) as YtDlpInfoJson;
+  } catch {
+    throw new AppError(
+      "PROCESSING_FAILED",
+      "Received invalid metadata from the source.",
+      502,
+      capability
+    );
+  }
+
+  if (parsed.drm) {
+    throw new AppError(
+      "DOWNLOAD_NOT_PERMITTED",
+      "This media is protected by DRM and cannot be downloaded.",
+      403,
+      capability
+    );
+  }
+
+  if (parsed.is_live) {
+    throw new AppError(
+      "DOWNLOAD_NOT_PERMITTED",
+      "Active livestreams cannot be downloaded.",
+      400,
+      capability
+    );
+  }
+
+  if (
+    typeof parsed.duration === "number" &&
+    parsed.duration > config.maxDurationSeconds
+  ) {
+    throw new AppError(
+      "DURATION_EXCEEDED",
+      `Media exceeds the maximum allowed duration of ${Math.round(config.maxDurationSeconds / 60)} minutes.`,
+      400,
+      capability
+    );
+  }
+
+  return parsed;
+}
+
+export function buildYtDlpMetadata(params: {
+  info: YtDlpInfoJson;
+  providerId: ProviderId;
+  providerName: string;
+  sourceUrl: string;
+  normalizedUrl: string;
+  allowVideo: boolean;
+  allowAudio: boolean;
+}): MediaMetadata {
+  const { info, providerId, providerName, sourceUrl, normalizedUrl, allowVideo, allowAudio } = params;
+  const rawFormats = (info.formats || []).filter(
+    (f) => f.format_id && f.ext !== "mhtml" && f.protocol !== "mhtml"
+  );
+
+  const audioStreams = rawFormats.filter(
+    (f) =>
+      (!f.vcodec || f.vcodec === "none") &&
+      f.acodec &&
+      f.acodec !== "none" &&
+      !f.format_id?.endsWith("-drc") &&
+      (f.ext === "m4a" || f.ext === "webm" || f.ext === "mp3" || f.ext === "opus" || f.ext === "ogg" || f.ext === "aac")
+  );
+
+  const bestAudioM4a = audioStreams
+    .filter((a) => a.ext === "m4a" || a.acodec?.includes("mp4a"))
+    .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
+
+  const bestAudioWebm = audioStreams
+    .filter((a) => a.ext === "webm" || a.acodec?.includes("opus") || a.acodec?.includes("vorbis"))
+    .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
+
+  const bestAudioAny = audioStreams
+    .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
+
+  const videoFormats: VideoFormatOption[] = [];
+  if (allowVideo) {
+    const seenKeys = new Set<string>();
+    const rawVideo = rawFormats.filter(
+      (f) =>
+        f.vcodec &&
+        f.vcodec !== "none" &&
+        typeof f.height === "number" &&
+        f.height > 0 &&
+        (f.ext === "mp4" || f.ext === "webm" || f.ext === "mov")
+    );
+
+    // Sort descending by height, then HTTPS over m3u8, then MP4/H264 preference, then progressive vs adaptive, then fps
+    rawVideo.sort((a, b) => {
+      const hDiff = (b.height || 0) - (a.height || 0);
+      if (hDiff !== 0) return hDiff;
+      const aProto = a.protocol === "https" || a.protocol === "http" ? 2 : 0;
+      const bProto = b.protocol === "https" || b.protocol === "http" ? 2 : 0;
+      if (bProto !== aProto) return bProto - aProto;
+      const aHasAudio = a.acodec && a.acodec !== "none" ? 1 : 0;
+      const bHasAudio = b.acodec && b.acodec !== "none" ? 1 : 0;
+      const aCodecBonus = a.vcodec?.startsWith("avc1") ? 2 : 0;
+      const bCodecBonus = b.vcodec?.startsWith("avc1") ? 2 : 0;
+      const aScore = (a.ext === "mp4" ? 2 : 0) + aHasAudio + aCodecBonus;
+      const bScore = (b.ext === "mp4" ? 2 : 0) + bHasAudio + bCodecBonus;
+      if (bScore !== aScore) return bScore - aScore;
+      return (b.fps || 0) - (a.fps || 0);
+    });
+
+    for (const f of rawVideo) {
+      const height = f.height!;
+      const container = normalizeVideoContainer(f.ext);
+      if (container === "unknown") continue;
+
+      const hasAudio = Boolean(f.acodec && f.acodec !== "none");
+      const matchedAudio = hasAudio
+        ? null
+        : container === "mp4"
+          ? bestAudioM4a || bestAudioAny
+          : container === "webm"
+            ? bestAudioWebm || null
+            : bestAudioAny;
+
+      if (!hasAudio && !matchedAudio) {
+        continue;
+      }
+
+      const dedupeKey = `${height}-${container}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const vSize = f.filesize ?? f.filesize_approx ?? null;
+      const aSize = matchedAudio ? matchedAudio.filesize ?? matchedAudio.filesize_approx ?? null : 0;
+      const totalSize =
+        typeof vSize === "number" && typeof aSize === "number" ? vSize + aSize : vSize;
+      const isEstimated =
+        f.filesize == null && (f.filesize_approx != null || matchedAudio?.filesize == null);
+
+      if (typeof totalSize === "number" && totalSize > config.maxFileSizeBytes) {
+        continue;
+      }
+
+      const formatId = matchedAudio ? `${f.format_id}+${matchedAudio.format_id}` : f.format_id!;
+      const label = QUALITY_LABELS[height] || `${height}p`;
+
+      videoFormats.push({
+        id: formatId,
+        label,
+        resolutionHeight: height,
+        width: f.width ?? null,
+        height,
+        container,
+        videoCodec: normalizeCodecName(f.vcodec),
+        audioCodec: hasAudio
+          ? normalizeCodecName(f.acodec)
+          : matchedAudio
+            ? normalizeCodecName(matchedAudio.acodec)
+            : null,
+        fps: f.fps ? Math.round(f.fps) : null,
+        filesizeBytes: totalSize,
+        filesizeEstimated: Boolean(totalSize && isEstimated),
+        hasAudio: hasAudio || Boolean(matchedAudio),
+        requiresMerge: !hasAudio && Boolean(matchedAudio),
+        qualityRank: height * 10 + (container === "mp4" ? 5 : 1),
+      });
+    }
+  }
+
+  const audioFormats: AudioFormatOption[] = [];
+  if (allowAudio) {
+    const sourceAudio = bestAudioAny;
+    const sourceBitrate = sourceAudio
+      ? Math.round(sourceAudio.abr || sourceAudio.tbr || 0) || null
+      : null;
+    const duration = typeof info.duration === "number" ? info.duration : null;
+
+    if (sourceAudio?.format_id) {
+      const origExt = (sourceAudio.ext || "m4a").toLowerCase();
+      const safeOrigContainer: AudioFormatOption["container"] =
+        origExt === "m4a" || origExt === "webm" || origExt === "opus" || origExt === "mp3" || origExt === "ogg" || origExt === "aac" || origExt === "flac"
+          ? (origExt === "webm" ? "opus" : origExt)
+          : "original";
+
+      audioFormats.push({
+        id: `orig:${sourceAudio.format_id}:${origExt}`,
+        label: `Original (${origExt.toUpperCase()}${sourceBitrate ? ` · ${sourceBitrate} kbps` : ""})`,
+        container: safeOrigContainer,
+        codec: normalizeCodecName(sourceAudio.acodec),
+        bitrateKbps: sourceBitrate,
+        sourceBitrateKbps: sourceBitrate,
+        isTranscoded: false,
+        filesizeBytes: sourceAudio.filesize ?? sourceAudio.filesize_approx ?? null,
+        filesizeEstimated: sourceAudio.filesize == null && sourceAudio.filesize_approx != null,
+      });
+    }
+
+    // Only offer transcode bitrates that do not exceed the original source bitrate
+    const maxAllowedKbps = sourceBitrate ? Math.min(320, Math.max(96, sourceBitrate)) : 192;
+    const candidateBitrates = [320, 256, 192, 128, 96, 64].filter(
+      (kbps) => kbps <= maxAllowedKbps
+    );
+    const chosenBitrates = candidateBitrates.slice(0, 3);
+    if (!chosenBitrates.includes(128) && maxAllowedKbps >= 128) {
+      chosenBitrates.push(128);
+    }
+
+    for (const kbps of chosenBitrates) {
+      const estBytes =
+        duration && duration > 0 ? Math.round((kbps * 1000 * duration) / 8) : null;
+      audioFormats.push({
+        id: `mp3:${kbps}`,
+        label: `MP3 · ${kbps} kbps`,
+        container: "mp3",
+        codec: "MP3",
+        bitrateKbps: kbps,
+        sourceBitrateKbps: sourceBitrate,
+        isTranscoded: true,
+        filesizeBytes: estBytes,
+        filesizeEstimated: estBytes !== null,
+      });
+    }
+
+    const m4aKbps = Math.min(256, maxAllowedKbps);
+    if (sourceAudio?.ext !== "m4a") {
+      const estBytes =
+        duration && duration > 0 ? Math.round((m4aKbps * 1000 * duration) / 8) : null;
+      audioFormats.push({
+        id: `m4a:${m4aKbps}`,
+        label: `M4A (AAC) · ${m4aKbps} kbps`,
+        container: "m4a",
+        codec: "AAC",
+        bitrateKbps: m4aKbps,
+        sourceBitrateKbps: sourceBitrate,
+        isTranscoded: true,
+        filesizeBytes: estBytes,
+        filesizeEstimated: estBytes !== null,
+      });
+    }
+
+    // WAV uncompressed PCM (estimate ~1411 kbps 16-bit 44.1kHz stereo)
+    const wavEstBytes =
+      duration && duration > 0 ? Math.round(duration * 176400) : null;
+    if (!wavEstBytes || wavEstBytes <= config.maxFileSizeBytes) {
+      audioFormats.push({
+        id: "wav:pcm",
+        label: "WAV (Uncompressed PCM)",
+        container: "wav",
+        codec: "PCM",
+        bitrateKbps: 1411,
+        sourceBitrateKbps: sourceBitrate,
+        isTranscoded: true,
+        filesizeBytes: wavEstBytes,
+        filesizeEstimated: wavEstBytes !== null,
+      });
+    }
+  }
+
+  const creator = info.uploader || info.channel || info.artist || info.creator || null;
+  const durationSeconds =
+    typeof info.duration === "number" && info.duration > 0
+      ? Math.round(info.duration)
+      : null;
+
+  const mediaType: MediaMetadata["mediaType"] =
+    videoFormats.length > 0 && audioFormats.length > 0
+      ? "video+audio"
+      : videoFormats.length > 0
+        ? "video"
+        : "audio";
+
+  return {
+    id: crypto.randomUUID(),
+    providerId,
+    providerName,
+    sourceUrl,
+    normalizedUrl,
+    title: (info.title || "Untitled media").trim(),
+    creator: creator ? creator.trim() : null,
+    durationSeconds,
+    thumbnailUrl: info.thumbnail || null,
+    mediaType,
+    videoFormats,
+    audioFormats,
+    warnings: [],
+  };
+}
+
+function parseProgressLine(line: string): {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  speedBytesPerSec: number | null;
+  etaSeconds: number | null;
+  progressPercent: number | null;
+} | null {
+  // Format: RELAY_PROGRESS|<downloaded>|<total>|<speed>|<eta>
+  if (!line.startsWith("RELAY_PROGRESS|")) return null;
+  const [, dlRaw, totalRaw, speedRaw, etaRaw] = line.split("|");
+  const downloadedBytes = Number.parseFloat(dlRaw);
+  const totalParsed = Number.parseFloat(totalRaw);
+  const speedParsed = Number.parseFloat(speedRaw);
+  const etaParsed = Number.parseFloat(etaRaw);
+
+  if (!Number.isFinite(downloadedBytes)) return null;
+  const totalBytes = Number.isFinite(totalParsed) && totalParsed > 0 ? Math.round(totalParsed) : null;
+  const speedBytesPerSec =
+    Number.isFinite(speedParsed) && speedParsed > 0 ? Math.round(speedParsed) : null;
+  const etaSeconds = Number.isFinite(etaParsed) && etaParsed >= 0 ? Math.round(etaParsed) : null;
+  const progressPercent =
+    totalBytes && totalBytes > 0
+      ? Math.min(99, Math.max(0, Math.round((downloadedBytes / totalBytes) * 100)))
+      : null;
+
+  return {
+    downloadedBytes: Math.round(downloadedBytes),
+    totalBytes,
+    speedBytesPerSec,
+    etaSeconds,
+    progressPercent,
+  };
+}
+
+export async function downloadWithYtDlp(
+  params: PrepareDownloadParams,
+  capability: ProviderCapability
+): Promise<PreparedDownloadResult> {
+  const { sourceUrl, mediaKind, formatId, videoFormat, audioFormat, outputBasePath, signal, onProgress } =
+    params;
+
+  onProgress({
+    status: "preparing_media",
+    progressPercent: null,
+    downloadedBytes: 0,
+    totalBytes: null,
+    speedBytesPerSec: null,
+    etaSeconds: null,
+  });
+
+  const maxSizeMb = `${Math.floor(config.maxFileSizeBytes / (1024 * 1024))}M`;
+  const outputTemplate = `${outputBasePath}.%(ext)s`;
+  const args: string[] = [
+    "--no-playlist",
+    "--no-warnings",
+    "--newline",
+    "--js-runtimes",
+    "node",
+    "--max-filesize",
+    maxSizeMb,
+    "--progress-template",
+    "download:RELAY_PROGRESS|%(progress.downloaded_bytes)s|%(progress.total_bytes|progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+  ];
+
+  let expectedExtension = "mp4";
+  let expectedMime = "video/mp4";
+
+  if (mediaKind === "video") {
+    const ext = videoFormat?.container && videoFormat.container !== "unknown" ? videoFormat.container : "mp4";
+    expectedExtension = assertSafeExtension(ext);
+    expectedMime =
+      expectedExtension === "webm"
+        ? "video/webm"
+        : expectedExtension === "mov"
+          ? "video/quicktime"
+          : "video/mp4";
+
+    if (!/^[a-zA-Z0-9_+.-]+$/.test(formatId)) {
+      throw new AppError("FORMAT_UNAVAILABLE", "Invalid video format identifier.", 400, capability);
+    }
+
+    args.push("-f", formatId);
+    if (videoFormat?.requiresMerge) {
+      args.push("--merge-output-format", expectedExtension);
+    }
+  } else {
+    if (formatId.startsWith("orig:")) {
+      const [, rawId, rawExt] = formatId.split(":");
+      if (!rawId || !/^[a-zA-Z0-9_.-]+$/.test(rawId)) {
+        throw new AppError("FORMAT_UNAVAILABLE", "Invalid audio format identifier.", 400, capability);
+      }
+      expectedExtension = assertSafeExtension(rawExt === "webm" ? "webm" : rawExt || "m4a");
+      expectedMime =
+        expectedExtension === "m4a"
+          ? "audio/mp4"
+          : expectedExtension === "mp3"
+            ? "audio/mpeg"
+            : expectedExtension === "ogg"
+              ? "audio/ogg"
+              : "audio/webm";
+      args.push("-f", rawId);
+    } else {
+      const [targetCodec, targetBitrate] = formatId.split(":");
+      const safeCodec = assertSafeExtension(targetCodec || "mp3");
+      expectedExtension = safeCodec;
+      expectedMime =
+        safeCodec === "mp3"
+          ? "audio/mpeg"
+          : safeCodec === "m4a"
+            ? "audio/mp4"
+            : safeCodec === "wav"
+              ? "audio/wav"
+              : "audio/aac";
+
+      args.push("-f", "bestaudio/best", "-x", "--audio-format", safeCodec);
+      if (safeCodec !== "wav" && targetBitrate && /^\d{2,3}$/.test(targetBitrate)) {
+        args.push("--audio-quality", `${targetBitrate}K`);
+      } else if (audioFormat?.bitrateKbps && safeCodec !== "wav") {
+        args.push("--audio-quality", `${audioFormat.bitrateKbps}K`);
+      }
+    }
+  }
+
+  args.push("-o", outputTemplate, "--", sourceUrl);
+
+  const result = await runSafeBinary("yt-dlp", args, {
+    timeoutMs: config.processTimeoutMs,
+    signal,
+    onStdoutLine: (line) => {
+      const parsed = parseProgressLine(line);
+      if (parsed) {
+        onProgress({
+          status: "processing",
+          ...parsed,
+        });
+      }
+    },
+  });
+
+  if (result.exitCode !== 0) {
+    throw mapYtDlpError(result.stderr, capability);
+  }
+
+  // Locate the generated file safely inside config.tempDir
+  const baseName = path.basename(outputBasePath);
+  const dirEntries = await fsp.readdir(config.tempDir);
+  const matched = dirEntries.find((entry) => entry.startsWith(`${baseName}.`) && !entry.endsWith(".part"));
+  if (!matched) {
+    throw new AppError(
+      "PROCESSING_FAILED",
+      "Media processing finished, but the output file was not produced.",
+      500,
+      capability
+    );
+  }
+
+  const finalPath = path.join(config.tempDir, matched);
+  const stat = await fsp.stat(finalPath);
+  if (!fs.existsSync(finalPath) || stat.size === 0) {
+    throw new AppError("PROCESSING_FAILED", "Output file was empty.", 500, capability);
+  }
+
+  const actualExt = path.extname(matched).replace(/^\./, "").toLowerCase() || expectedExtension;
+  const safeActualExt = assertSafeExtension(actualExt);
+
+  return {
+    filePath: finalPath,
+    extension: safeActualExt,
+    mimeType:
+      safeActualExt === "mp4"
+        ? "video/mp4"
+        : safeActualExt === "webm"
+          ? mediaKind === "audio"
+            ? "audio/webm"
+            : "video/webm"
+          : safeActualExt === "mov"
+            ? "video/quicktime"
+            : safeActualExt === "mp3"
+              ? "audio/mpeg"
+              : safeActualExt === "m4a"
+                ? "audio/mp4"
+                : safeActualExt === "wav"
+                  ? "audio/wav"
+                  : expectedMime,
+    fileSizeBytes: stat.size,
+  };
+}

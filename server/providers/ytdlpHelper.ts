@@ -76,6 +76,7 @@ function normalizeVideoContainer(ext: string | undefined): VideoFormatOption["co
   if (ext === "mp4" || ext === "m4v") return "mp4";
   if (ext === "webm") return "webm";
   if (ext === "mov") return "mov";
+  if (ext === "mkv") return "mkv";
   return "unknown";
 }
 
@@ -311,14 +312,12 @@ export function buildYtDlpMetadata(params: {
   const videoFormats: VideoFormatOption[] = [];
   if (allowVideo) {
     const seenKeys = new Set<string>();
-    const rawVideo = rawFormats.filter(
-      (f) =>
-        f.vcodec &&
-        f.vcodec !== "none" &&
-        typeof f.height === "number" &&
-        f.height > 0 &&
-        (f.ext === "mp4" || f.ext === "webm" || f.ext === "mov")
-    );
+    const rawVideo = rawFormats.filter((f) => {
+      const hasVideoCodec = Boolean(f.vcodec && f.vcodec !== "none");
+      const hasVideoExt = Boolean((f as { video_ext?: string }).video_ext && (f as { video_ext?: string }).video_ext !== "none");
+      const container = normalizeVideoContainer(f.ext);
+      return (hasVideoCodec || hasVideoExt) && container !== "unknown";
+    });
 
     // Sort descending by height, then HTTPS over m3u8, then MP4/H264 preference, then progressive vs adaptive, then fps
     rawVideo.sort((a, b) => {
@@ -338,7 +337,7 @@ export function buildYtDlpMetadata(params: {
     });
 
     for (const f of rawVideo) {
-      const height = f.height!;
+      const height = typeof f.height === "number" && f.height > 0 ? f.height : null;
       const container = normalizeVideoContainer(f.ext);
       if (container === "unknown") continue;
 
@@ -346,16 +345,12 @@ export function buildYtDlpMetadata(params: {
       const matchedAudio = hasAudio
         ? null
         : container === "mp4"
-          ? bestAudioM4a || bestAudioAny
+          ? bestAudioM4a || bestAudioAny || null
           : container === "webm"
-            ? bestAudioWebm || null
-            : bestAudioAny;
+            ? bestAudioWebm || bestAudioAny || null
+            : bestAudioAny || null;
 
-      if (!hasAudio && !matchedAudio) {
-        continue;
-      }
-
-      const dedupeKey = `${height}-${container}`;
+      const dedupeKey = `${height ?? "auto"}-${container}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
@@ -384,7 +379,7 @@ export function buildYtDlpMetadata(params: {
       }
 
       const formatId = matchedAudio ? `${f.format_id}+${matchedAudio.format_id}` : f.format_id!;
-      const label = QUALITY_LABELS[height] || `${height}p`;
+      const label = height ? QUALITY_LABELS[height] || `${height}p` : "Best Quality";
 
       videoFormats.push({
         id: formatId,
@@ -404,7 +399,7 @@ export function buildYtDlpMetadata(params: {
         filesizeEstimated: Boolean(totalSize && isEstimated),
         hasAudio: hasAudio || Boolean(matchedAudio),
         requiresMerge: !hasAudio && Boolean(matchedAudio),
-        qualityRank: height * 10 + (container === "mp4" ? 5 : 1),
+        qualityRank: (height ?? 720) * 10 + (container === "mp4" ? 5 : 1),
       });
     }
   }
@@ -610,7 +605,9 @@ export async function downloadWithYtDlp(
         ? "video/webm"
         : expectedExtension === "mov"
           ? "video/quicktime"
-          : "video/mp4";
+          : expectedExtension === "mkv"
+            ? "video/x-matroska"
+            : "video/mp4";
 
     if (!/^[a-zA-Z0-9_+.-]+$/.test(formatId)) {
       throw new AppError("FORMAT_UNAVAILABLE", "Invalid video format identifier.", 400, capability);

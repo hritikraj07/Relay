@@ -69,7 +69,7 @@ export interface VideoFormatOption {
   resolutionHeight: number | null;
   width: number | null;
   height: number | null;
-  container: "mp4" | "webm" | "mov" | "unknown";
+  container: "mp4" | "webm" | "mov" | "mkv" | "unknown";
   videoCodec: string | null;
   audioCodec: string | null;
   fps: number | null;

@@ -148,6 +148,36 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     await proxyToWorker(req, res);
     return;
   }
+
+  // On Vercel production, never fall back to local yt-dlp/gallery-dl binaries.
+  if (process.env.VERCEL === "1" || process.env.VERCEL === "true") {
+    const reqUrl = req.url || "/api/health";
+    if (reqUrl.startsWith("/api/health")) {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          ok: false,
+          status: "worker_not_configured",
+          workerConfigured: false,
+        })
+      );
+      return;
+    }
+
+    res.statusCode = 503;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        ok: false,
+        code: "WORKER_NOT_CONFIGURED",
+        message:
+          "WORKER_URL is not configured in Vercel Production environment variables. Local binary extraction is disabled on Vercel.",
+      })
+    );
+    return;
+  }
+
   const app = getLocalApp();
   app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
 }

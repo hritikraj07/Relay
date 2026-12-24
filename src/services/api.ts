@@ -94,11 +94,31 @@ export async function inspectUrl(
   url: string,
   signal?: AbortSignal
 ): Promise<InspectUrlResponse> {
-  return requestJson<InspectUrlResponse>("/api/inspect", {
+  const data = await requestJson<InspectUrlResponse>("/api/inspect", {
     method: "POST",
     body: JSON.stringify({ url }),
     signal,
   });
+
+  if (
+    !data ||
+    data.ok !== true ||
+    !data.capability ||
+    !data.resolution ||
+    (data.media &&
+      (!Array.isArray(data.media.videoFormats) || !Array.isArray(data.media.audioFormats)))
+  ) {
+    throw new ApiClientError(
+      {
+        ok: false,
+        code: "MALFORMED_WORKER_RESPONSE",
+        message: "Received an incomplete or malformed inspection response from the server.",
+      },
+      502
+    );
+  }
+
+  return data;
 }
 
 export async function fetchDownloads(): Promise<DownloadJob[]> {

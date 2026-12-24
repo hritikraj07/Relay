@@ -14,6 +14,7 @@ import { validateAndNormalizeExternalUrl } from "../security/ssrf.js";
 import { parseDurationSeconds } from "../utils/duration.js";
 import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
+import { logger } from "../utils/logger.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
 import type { PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
 
@@ -46,6 +47,7 @@ export interface YtDlpInfoJson {
   channel?: string;
   artist?: string;
   creator?: string;
+  description?: string | null;
   duration?: number | null;
   duration_string?: string | null;
   thumbnail?: string | null;
@@ -247,6 +249,18 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
     );
   }
   if (
+    lower.includes("confirm you're not a bot") ||
+    lower.includes("confirm you’re not a bot") ||
+    lower.includes("not a bot")
+  ) {
+    return new AppError(
+      "RATE_LIMITED",
+      "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.",
+      429,
+      capability
+    );
+  }
+  if (
     lower.includes("sign in") ||
     lower.includes("login") ||
     lower.includes("cookies") ||
@@ -257,6 +271,46 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "AUTH_REQUIRED",
       "The media requires authentication or age verification on the source platform.",
       401,
+      capability
+    );
+  }
+  if (lower.includes("http error 403") || lower.includes("403: forbidden")) {
+    return new AppError(
+      "ACCESS_RESTRICTED",
+      "The source platform denied access to this media stream (HTTP 403).",
+      403,
+      capability
+    );
+  }
+  if (lower.includes("unsupported url")) {
+    return new AppError(
+      "UNSUPPORTED_URL_FORMAT",
+      "This URL format is not supported by the media extractor.",
+      400,
+      capability
+    );
+  }
+  if (
+    lower.includes("requested format is not available") ||
+    lower.includes("no video formats")
+  ) {
+    return new AppError(
+      "NO_AVAILABLE_FORMATS",
+      "No downloadable formats are currently available for this media item.",
+      404,
+      capability
+    );
+  }
+  if (
+    lower.includes("unable to extract") ||
+    lower.includes("player response") ||
+    lower.includes("nsig") ||
+    lower.includes("js challenge")
+  ) {
+    return new AppError(
+      "PROVIDER_UNAVAILABLE",
+      "Could not extract playable streams from this source right now. Please try again shortly.",
+      503,
       capability
     );
   }
@@ -331,6 +385,8 @@ export async function inspectWithYtDlp(
     "--skip-download",
     "--js-runtimes",
     "node",
+    "--remote-components",
+    "ejs:github",
     "--socket-timeout",
     "15",
     "--",
@@ -343,6 +399,11 @@ export async function inspectWithYtDlp(
   });
 
   if (result.exitCode !== 0 || !result.stdout.trim()) {
+    logger.warn("yt-dlp inspection failed", {
+      provider: capability.id,
+      exitCode: result.exitCode,
+      stderr: result.stderr.trim().slice(0, 800),
+    });
     throw mapYtDlpError(result.stderr, capability);
   }
 
@@ -444,8 +505,11 @@ export function buildYtDlpMetadata(params: {
   if (allowVideo) {
     const seenKeys = new Set<string>();
     const rawVideo = rawFormats.filter((f) => {
+      const note = (f.format_note || "").toLowerCase();
+      if (note.includes("storyboard")) return false;
+      if (typeof f.height === "number" && f.height > 0 && f.height < 100) return false;
       const hasVideoCodec = Boolean(f.vcodec && f.vcodec !== "none");
-      const hasVideoExt = Boolean((f as { video_ext?: string }).video_ext && (f as { video_ext?: string }).video_ext !== "none");
+      const hasVideoExt = Boolean(f.video_ext && f.video_ext !== "none");
       const container = normalizeVideoContainer(f.ext);
       return (hasVideoCodec || hasVideoExt) && container !== "unknown";
     });
@@ -626,6 +690,10 @@ export function buildYtDlpMetadata(params: {
   }
 
   const creator = info.uploader || info.channel || info.artist || info.creator || null;
+  const description =
+    typeof info.description === "string" && info.description.trim()
+      ? info.description.trim().slice(0, 500)
+      : null;
   const durationSeconds = duration;
 
   const mediaType: MediaMetadata["mediaType"] =
@@ -643,6 +711,7 @@ export function buildYtDlpMetadata(params: {
     normalizedUrl,
     title: (info.title || "Untitled media").trim(),
     creator: creator ? creator.trim() : null,
+    description,
     durationSeconds,
     thumbnailUrl: info.thumbnail || null,
     mediaType,
@@ -710,6 +779,8 @@ export async function downloadWithYtDlp(
     "--newline",
     "--js-runtimes",
     "node",
+    "--remote-components",
+    "ejs:github",
     "--max-filesize",
     maxSizeMb,
     "--progress-template",

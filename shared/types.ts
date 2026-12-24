@@ -93,6 +93,52 @@ export interface AudioFormatOption {
   filesizeEstimated: boolean;
 }
 
+export type NormalizedFormatType = "video+audio" | "video" | "audio";
+
+export type NormalizedDownloadCapability =
+  | "direct"
+  | "ffmpeg_merge"
+  | "ffmpeg_transcode";
+
+export interface NormalizedFormatItem {
+  formatId: string;
+  extension: string;
+  formatType: NormalizedFormatType;
+  resolution: string | null;
+  qualityLabel: string;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  bitrate: number | null;
+  exactSize: number | null;
+  approximateSize: number | null;
+  downloadCapability: NormalizedDownloadCapability;
+  requiresMerge: boolean;
+  fps: number | null;
+}
+
+export interface NormalizedMediaInspection {
+  success: true;
+  source: ProviderId;
+  canonicalUrl: string;
+  title: string;
+  thumbnail: string | null;
+  uploader: string | null;
+  duration: number | null;
+  description: string | null;
+  availableFormats: NormalizedFormatItem[];
+  availableQualities: string[];
+  videoFormats: NormalizedFormatItem[];
+  audioFormats: NormalizedFormatItem[];
+  selectedFormat: NormalizedFormatItem | null;
+  fileSize: number | null;
+  approximateFileSize: number | null;
+  resolution: string | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  bitrate: number | null;
+  requiresMerge: boolean;
+}
+
 export interface MediaMetadata {
   id: string;
   providerId: ProviderId;
@@ -101,6 +147,7 @@ export interface MediaMetadata {
   normalizedUrl: string;
   title: string;
   creator: string | null;
+  description?: string | null;
   durationSeconds: number | null;
   thumbnailUrl: string | null;
   mediaType: "video" | "audio" | "video+audio";
@@ -163,7 +210,9 @@ export interface DownloadJob {
 
 export interface InspectUrlResponse {
   ok: true;
+  success?: true;
   media?: MediaMetadata;
+  normalized?: NormalizedMediaInspection;
   capability: ProviderCapability;
   resolution: ResolvedMediaReference;
   capabilityStatus: InspectionCapabilityStatus;
@@ -204,6 +253,10 @@ export type ApiErrorCode =
   | "PROVIDER_UNAVAILABLE"
   | "BINARY_UNAVAILABLE"
   | "EXTRACTOR_UNAVAILABLE"
+  | "WORKER_NOT_CONFIGURED"
+  | "WORKER_UNREACHABLE"
+  | "WORKER_TIMEOUT"
+  | "MALFORMED_WORKER_RESPONSE"
   | "PROCESSING_FAILED"
   | "BAD_REQUEST"
   | "INSTAGRAM_AUTH_REQUIRED"

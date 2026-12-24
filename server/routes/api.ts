@@ -8,6 +8,7 @@ import { downloadRateLimiter, inspectRateLimiter } from "../middleware/rateLimit
 import { getAllProviderCapabilities, inspectMediaUrl } from "../providers/registry.js";
 import { instagramProvider } from "../providers/instagram.js";
 import { getStorageInfo, purgeIdleTempFiles } from "../services/cleanup.js";
+import { buildNormalizedInspection } from "../services/normalizeInspection.js";
 import {
   getProviderDiagnostics,
   getSystemHealthReport,
@@ -111,9 +112,14 @@ apiRouter.post("/inspect", inspectRateLimiter, async (req, res, next) => {
     if (result.media) {
       jobStore.saveMediaMetadata(result.media);
     }
+    const normalized = result.media
+      ? buildNormalizedInspection(result.media, result.resolution.canonicalUrl)
+      : undefined;
     res.json({
       ok: true,
+      success: true,
       media: result.media,
+      normalized,
       capability: result.capability,
       resolution: result.resolution,
       capabilityStatus: result.capabilityStatus,

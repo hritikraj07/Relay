@@ -25,7 +25,22 @@ const HOP_BY_HOP_HEADERS = new Set([
   "host",
 ]);
 
-function tryRedirectSignedFile(req: IncomingMessage, res: ServerResponse, reqUrl: string): boolean {
+const DEFAULT_PROXY_TIMEOUT_MS = 55_000;
+
+export interface ProxyOverrides {
+  workerUrl?: string;
+  workerAuthToken?: string;
+  isVercel?: boolean;
+  proxyTimeoutMs?: number;
+}
+
+function tryRedirectSignedFile(
+  req: IncomingMessage,
+  res: ServerResponse,
+  reqUrl: string,
+  workerUrl: string,
+  workerAuthToken: string
+): boolean {
   if ((req.method || "GET").toUpperCase() !== "GET") return false;
   let parsed: URL;
   try {
@@ -38,16 +53,16 @@ function tryRedirectSignedFile(req: IncomingMessage, res: ServerResponse, reqUrl
   if (!match) return false;
 
   const jobId = decodeURIComponent(match[1]);
-  const target = new URL(`${config.workerUrl}/api/downloads/${encodeURIComponent(jobId)}/file`);
+  const target = new URL(`${workerUrl}/api/downloads/${encodeURIComponent(jobId)}/file`);
   const inline = parsed.searchParams.get("inline");
   if (inline) {
     target.searchParams.set("inline", inline);
   }
 
-  if (config.workerAuthToken) {
+  if (workerAuthToken) {
     const expires = Date.now() + 5 * 60 * 1000;
     const sig = crypto
-      .createHmac("sha256", config.workerAuthToken)
+      .createHmac("sha256", workerAuthToken)
       .update(`${jobId}:${expires}`)
       .digest("hex");
     target.searchParams.set("expires", String(expires));
@@ -61,7 +76,11 @@ function tryRedirectSignedFile(req: IncomingMessage, res: ServerResponse, reqUrl
   return true;
 }
 
-async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function proxyToWorker(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: { workerUrl: string; workerAuthToken: string; proxyTimeoutMs: number }
+): Promise<void> {
   const reqUrl = req.url || "/api/health";
   if (!reqUrl.startsWith("/api")) {
     res.statusCode = 404;
@@ -71,27 +90,37 @@ async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise
 
   // Redirect binary file downloads & inline media playback directly to the worker
   // using a short-lived HMAC signature so large files bypass Vercel's 4.5 MB payload limit.
-  if (tryRedirectSignedFile(req, res, reqUrl)) {
+  if (tryRedirectSignedFile(req, res, reqUrl, opts.workerUrl, opts.workerAuthToken)) {
     return;
   }
 
-  const targetUrl = `${config.workerUrl}${reqUrl}`;
+  const targetUrl = `${opts.workerUrl}${reqUrl}`;
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (!value || HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
     headers.set(key, Array.isArray(value) ? value.join(", ") : value);
   }
-  if (config.workerAuthToken) {
-    headers.set("x-worker-token", config.workerAuthToken);
+  if (opts.workerAuthToken) {
+    headers.set("x-worker-token", opts.workerAuthToken);
   }
 
   const method = (req.method || "GET").toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
+  const isSse = /^\/api\/downloads\/[^/]+\/events(?:\?|$)/.test(reqUrl);
 
   const controller = new AbortController();
-  req.on("close", () => {
+  let timedOut = false;
+  const timer = !isSse
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, opts.proxyTimeoutMs)
+    : null;
+
+  const onClose = () => {
     if (!res.writableEnded) controller.abort();
-  });
+  };
+  req.on("close", onClose);
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -102,6 +131,8 @@ async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise
       redirect: "manual",
       signal: controller.signal,
     } as RequestInit & { duplex?: "half" });
+
+    if (timer) clearTimeout(timer);
 
     res.statusCode = upstream.status;
     const wasCompressed = upstream.headers.has("content-encoding");
@@ -125,32 +156,55 @@ async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise
     });
     nodeStream.pipe(res);
   } catch (err) {
+    if (timer) clearTimeout(timer);
+    if (timedOut) {
+      res.statusCode = 504;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: "WORKER_TIMEOUT",
+          message: "The media worker timed out while processing this request. Please try again.",
+        })
+      );
+      return;
+    }
     if (controller.signal.aborted) return;
     res.statusCode = 502;
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
         ok: false,
-        error: {
-          code: "WORKER_UNREACHABLE",
-          message:
-            err instanceof Error
-              ? `Could not reach media worker: ${err.message}`
-              : "Could not reach media worker.",
-        },
+        code: "WORKER_UNREACHABLE",
+        message:
+          err instanceof Error
+            ? `Could not reach media worker: ${err.message}`
+            : "Could not reach media worker.",
       })
     );
+  } finally {
+    req.off("close", onClose);
   }
 }
 
-export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  if (config.workerUrl) {
-    await proxyToWorker(req, res);
+export async function handleProxyRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  overrides?: ProxyOverrides
+): Promise<void> {
+  const workerUrl = (overrides?.workerUrl ?? config.workerUrl).trim().replace(/\/+$/, "");
+  const workerAuthToken = (overrides?.workerAuthToken ?? config.workerAuthToken).trim();
+  const isVercel =
+    overrides?.isVercel ?? (process.env.VERCEL === "1" || process.env.VERCEL === "true");
+  const proxyTimeoutMs = overrides?.proxyTimeoutMs ?? DEFAULT_PROXY_TIMEOUT_MS;
+
+  if (workerUrl) {
+    await proxyToWorker(req, res, { workerUrl, workerAuthToken, proxyTimeoutMs });
     return;
   }
 
   // On Vercel production, never fall back to local yt-dlp/gallery-dl binaries.
-  if (process.env.VERCEL === "1" || process.env.VERCEL === "true") {
+  if (isVercel) {
     const reqUrl = req.url || "/api/health";
     if (reqUrl.startsWith("/api/health")) {
       res.statusCode = 200;
@@ -180,4 +234,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   const app = getLocalApp();
   app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+}
+
+export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  await handleProxyRequest(req, res);
 }

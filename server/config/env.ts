@@ -40,7 +40,7 @@ export const config = {
   maxFileSizeBytes: parsePositiveInt(process.env.MAX_FILE_SIZE_MB, 2048) * 1024 * 1024,
   maxDurationSeconds: parsePositiveInt(process.env.MAX_DURATION_SECONDS, 10800),
   maxConcurrentDownloads: parsePositiveInt(process.env.MAX_CONCURRENT_DOWNLOADS, 3),
-  metadataTimeoutMs: parsePositiveInt(process.env.METADATA_TIMEOUT_MS, 25000),
+  metadataTimeoutMs: parsePositiveInt(process.env.METADATA_TIMEOUT_MS, 40000),
   processTimeoutMs: parsePositiveInt(process.env.PROCESS_TIMEOUT_MS, 600000),
   youtubeApiKey: (process.env.YOUTUBE_API_KEY || "").trim(),
   vimeoAccessToken: (process.env.VIMEO_ACCESS_TOKEN || "").trim(),

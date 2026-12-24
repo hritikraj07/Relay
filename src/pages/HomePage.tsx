@@ -336,7 +336,7 @@ export function HomePage() {
       <section className="flex flex-col gap-5 pt-4 sm:pt-8">
         <div className="flex flex-col gap-2">
           <h1 className="text-2xl font-semibold tracking-tight text-[var(--foreground)] sm:text-3xl">
-            Relay
+            Download your media. Your way.
           </h1>
           <p className="text-sm text-[var(--muted-foreground)] sm:text-base">
             Paste a supported media link, choose your format and quality, and download.

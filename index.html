@@ -4,13 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <title>Relay</title>
+    <title>RelayHome</title>
     <script>
       (function () {
         try {
           var saved = localStorage.getItem("relay_theme");
           var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-          var isDark = saved === "dark" || ((saved === "system" || !saved) && prefersDark);
+          var isDark = saved === "dark" || (saved === "system" && prefersDark);
           if (isDark) document.documentElement.classList.add("dark");
         } catch (e) {}
       })();

@@ -359,12 +359,25 @@ export function buildYtDlpMetadata(params: {
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
-      const vSize = f.filesize ?? f.filesize_approx ?? null;
-      const aSize = matchedAudio ? matchedAudio.filesize ?? matchedAudio.filesize_approx ?? null : 0;
+      const rawVSize = f.filesize ?? f.filesize_approx ?? null;
+      const vSize =
+        rawVSize ??
+        (f.tbr && info.duration && info.duration > 0
+          ? Math.round(((f.tbr * 1000) / 8) * info.duration)
+          : null);
+      const rawASize = matchedAudio
+        ? matchedAudio.filesize ?? matchedAudio.filesize_approx ?? null
+        : 0;
+      const aSize =
+        rawASize ??
+        (matchedAudio?.tbr && info.duration && info.duration > 0
+          ? Math.round(((matchedAudio.tbr * 1000) / 8) * info.duration)
+          : null);
       const totalSize =
         typeof vSize === "number" && typeof aSize === "number" ? vSize + aSize : vSize;
       const isEstimated =
-        f.filesize == null && (f.filesize_approx != null || matchedAudio?.filesize == null);
+        f.filesize == null &&
+        (vSize != null || matchedAudio?.filesize == null);
 
       if (typeof totalSize === "number" && totalSize > config.maxFileSizeBytes) {
         continue;
@@ -411,6 +424,13 @@ export function buildYtDlpMetadata(params: {
           ? (origExt === "webm" ? "opus" : origExt)
           : "original";
 
+      const sourceAudioSize =
+        sourceAudio.filesize ??
+        sourceAudio.filesize_approx ??
+        (sourceAudio.tbr && duration && duration > 0
+          ? Math.round(((sourceAudio.tbr * 1000) / 8) * duration)
+          : null);
+
       audioFormats.push({
         id: `orig:${sourceAudio.format_id}:${origExt}`,
         label: `Original (${origExt.toUpperCase()}${sourceBitrate ? ` · ${sourceBitrate} kbps` : ""})`,
@@ -419,8 +439,8 @@ export function buildYtDlpMetadata(params: {
         bitrateKbps: sourceBitrate,
         sourceBitrateKbps: sourceBitrate,
         isTranscoded: false,
-        filesizeBytes: sourceAudio.filesize ?? sourceAudio.filesize_approx ?? null,
-        filesizeEstimated: sourceAudio.filesize == null && sourceAudio.filesize_approx != null,
+        filesizeBytes: sourceAudioSize,
+        filesizeEstimated: sourceAudio.filesize == null && sourceAudioSize != null,
       });
     }
 

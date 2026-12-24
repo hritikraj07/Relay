@@ -37,7 +37,7 @@ export function Navbar() {
               strokeLinejoin="round"
             />
           </svg>
-          <span>RelayHome</span>
+          <span>Relay</span>
         </NavLink>
 
         <button

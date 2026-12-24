@@ -39,6 +39,29 @@ function formatContainerLabel(container: string): string {
   return container.toUpperCase();
 }
 
+function getFormatSizeText(
+  filesizeBytes: number | null,
+  filesizeEstimated: boolean,
+  bitrateKbps?: number | null,
+  durationSeconds?: number | null
+): string {
+  if (typeof filesizeBytes === "number" && filesizeBytes > 0) {
+    return `${filesizeEstimated ? "~" : ""}${formatBytes(filesizeBytes)}`;
+  }
+  if (
+    typeof bitrateKbps === "number" &&
+    bitrateKbps > 0 &&
+    typeof durationSeconds === "number" &&
+    durationSeconds > 0
+  ) {
+    const estBytes = Math.round(((bitrateKbps * 1000) / 8) * durationSeconds);
+    if (estBytes > 0) {
+      return `~${formatBytes(estBytes)}`;
+    }
+  }
+  return "Size unavailable";
+}
+
 function pickInitialVideoFormat(
   formats: VideoFormatOption[],
   prefs: UserPreferences
@@ -186,6 +209,37 @@ export function FormatSelectorPanel({
 
   const currentFormatId = selectedTab === "video" ? selectedVideo?.id : selectedAudio?.id;
 
+  const selectedSizeText = useMemo(() => {
+    if (selectedTab === "video" && selectedVideo) {
+      return getFormatSizeText(
+        selectedVideo.filesizeBytes,
+        selectedVideo.filesizeEstimated
+      );
+    }
+    if (selectedTab === "audio" && selectedAudio) {
+      return getFormatSizeText(
+        selectedAudio.filesizeBytes,
+        selectedAudio.filesizeEstimated,
+        selectedAudio.bitrateKbps,
+        media.durationSeconds
+      );
+    }
+    return "Size unavailable";
+  }, [media.durationSeconds, selectedAudio, selectedTab, selectedVideo]);
+
+  const selectionSummaryText = useMemo(() => {
+    if (selectedTab === "video" && selectedVideo) {
+      return `${formatContainerLabel(selectedVideo.container)} · ${selectedVideo.label} · ${selectedSizeText}`;
+    }
+    if (selectedTab === "audio" && selectedAudio) {
+      const quality = selectedAudio.bitrateKbps
+        ? `${selectedAudio.bitrateKbps} kbps`
+        : selectedAudio.label;
+      return `${formatContainerLabel(selectedAudio.container)} · ${quality} · ${selectedSizeText}`;
+    }
+    return null;
+  }, [selectedAudio, selectedSizeText, selectedTab, selectedVideo]);
+
   const actionButtonText = useMemo(() => {
     if (selectedTab === "video" && selectedVideo) {
       return `Download ${formatContainerLabel(selectedVideo.container)} (${selectedVideo.label})`;
@@ -278,9 +332,10 @@ export function FormatSelectorPanel({
                 >
                   {filteredVideoFormats.map((fmt) => {
                     const isSelected = fmt.id === selectedVideo.id;
-                    const sizeText = fmt.filesizeBytes
-                      ? `${fmt.filesizeEstimated ? "~" : ""}${formatBytes(fmt.filesizeBytes)}`
-                      : "Size unknown";
+                    const sizeText = getFormatSizeText(
+                      fmt.filesizeBytes,
+                      fmt.filesizeEstimated
+                    );
                     return (
                       <button
                         key={fmt.id}
@@ -324,11 +379,10 @@ export function FormatSelectorPanel({
                 <div>
                   <dt className="text-[var(--muted-foreground)]">Estimated size</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {selectedVideo.filesizeBytes
-                      ? `${selectedVideo.filesizeEstimated ? "~" : ""}${formatBytes(
-                          selectedVideo.filesizeBytes
-                        )}`
-                      : "Unknown until download"}
+                    {getFormatSizeText(
+                      selectedVideo.filesizeBytes,
+                      selectedVideo.filesizeEstimated
+                    )}
                   </dd>
                 </div>
                 <div>
@@ -423,9 +477,12 @@ export function FormatSelectorPanel({
                 >
                   {filteredAudioFormats.map((fmt) => {
                     const isSelected = fmt.id === selectedAudio.id;
-                    const sizeText = fmt.filesizeBytes
-                      ? `${fmt.filesizeEstimated ? "~" : ""}${formatBytes(fmt.filesizeBytes)}`
-                      : "Size unknown";
+                    const sizeText = getFormatSizeText(
+                      fmt.filesizeBytes,
+                      fmt.filesizeEstimated,
+                      fmt.bitrateKbps,
+                      media.durationSeconds
+                    );
                     const qualityText = fmt.bitrateKbps
                       ? `${fmt.bitrateKbps} kbps`
                       : fmt.label;
@@ -479,11 +536,12 @@ export function FormatSelectorPanel({
                 <div>
                   <dt className="text-[var(--muted-foreground)]">Estimated size</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {selectedAudio.filesizeBytes
-                      ? `${selectedAudio.filesizeEstimated ? "~" : ""}${formatBytes(
-                          selectedAudio.filesizeBytes
-                        )}`
-                      : "Unknown until download"}
+                    {getFormatSizeText(
+                      selectedAudio.filesizeBytes,
+                      selectedAudio.filesizeEstimated,
+                      selectedAudio.bitrateKbps,
+                      media.durationSeconds
+                    )}
                   </dd>
                 </div>
 
@@ -520,6 +578,15 @@ export function FormatSelectorPanel({
       </Tabs>
 
       <div className="mt-5 flex flex-col gap-3 border-t border-[var(--border)] pt-4">
+        {selectionSummaryText ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+            <span>Selected</span>
+            <span className="font-mono-data font-medium text-[var(--foreground)]">
+              {selectionSummaryText}
+            </span>
+          </div>
+        ) : null}
+
         <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
@@ -597,6 +664,15 @@ export function FormatSelectorPanel({
             activeJob.status === "browser_saving" ||
             activeJob.status === "downloading" ? (
               <Progress value={activeJob.progressPercent} aria-label="Download progress" />
+            ) : null}
+
+            {activeJob.status === "completed" && activeJob.fileSizeBytes ? (
+              <p className="text-xs text-[var(--muted-foreground)] tabular-nums">
+                Final file size:{" "}
+                <span className="font-mono-data font-medium text-[var(--foreground)]">
+                  {formatBytes(activeJob.fileSizeBytes)}
+                </span>
+              </p>
             ) : null}
 
             {activeJob.status === "failed" || activeJob.status === "cancelled" ? (

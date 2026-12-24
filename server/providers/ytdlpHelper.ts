@@ -393,6 +393,7 @@ export async function inspectWithYtDlp(
     url,
   ];
 
+  const startedAt = Date.now();
   const result = await runSafeBinary("yt-dlp", args, {
     timeoutMs: config.metadataTimeoutMs,
     signal,
@@ -400,12 +401,20 @@ export async function inspectWithYtDlp(
 
   if (result.exitCode !== 0 || !result.stdout.trim()) {
     logger.warn("yt-dlp inspection failed", {
+      stage: "ytdlp_inspect_error",
       provider: capability.id,
+      durationMs: Date.now() - startedAt,
       exitCode: result.exitCode,
       stderr: result.stderr.trim().slice(0, 800),
     });
     throw mapYtDlpError(result.stderr, capability);
   }
+
+  logger.info("yt-dlp inspection succeeded", {
+    stage: "ytdlp_inspect_complete",
+    provider: capability.id,
+    durationMs: Date.now() - startedAt,
+  });
 
   let parsed: YtDlpInfoJson;
   try {

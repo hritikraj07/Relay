@@ -38,6 +38,24 @@ export function createApp() {
   );
   app.use(express.json({ limit: "64kb" }));
 
+  app.use("/api", (req, res, next) => {
+    const requestId = req.header("x-request-id") || crypto.randomUUID();
+    res.setHeader("x-request-id", requestId);
+    const startedAt = Date.now();
+    res.on("finish", () => {
+      if (req.path === "/health") return;
+      logger.info("Worker API request", {
+        requestId,
+        stage: "worker_http_complete",
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        durationMs: Date.now() - startedAt,
+      });
+    });
+    next();
+  });
+
   if (config.workerAuthToken) {
     const expectedToken = Buffer.from(config.workerAuthToken, "utf8");
     app.use("/api", (req, res, next) => {

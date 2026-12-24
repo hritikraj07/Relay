@@ -7,10 +7,31 @@ import { logger } from "../utils/logger.js";
 
 export function errorHandler(
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   _next: NextFunction
 ): void {
+  const requestId = req.header("x-request-id") || undefined;
+
+  if (
+    err instanceof SyntaxError &&
+    "status" in err &&
+    (err as { status?: number }).status === 400
+  ) {
+    logger.warn("Malformed JSON request body", {
+      requestId,
+      stage: "worker_body_parse",
+      status: 400,
+      errorCode: "BAD_REQUEST",
+    });
+    res.status(400).json({
+      ok: false,
+      code: "BAD_REQUEST",
+      message: "Invalid JSON request body.",
+    } satisfies ApiErrorResponse);
+    return;
+  }
+
   if (err instanceof multer.MulterError) {
     const message =
       err.code === "LIMIT_FILE_SIZE"

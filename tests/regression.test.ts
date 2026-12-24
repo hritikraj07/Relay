@@ -116,6 +116,16 @@ describe("Relay comprehensive regression suite", () => {
         }
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/json");
+        if (req.method === "POST") {
+          let body = "";
+          req.on("data", (c) => {
+            body += c.toString();
+          });
+          req.on("end", () => {
+            res.end(JSON.stringify({ ok: true, proxiedPath: req.url, echoed: body }));
+          });
+          return;
+        }
         res.end(JSON.stringify({ ok: true, proxiedPath: req.url }));
       });
       await new Promise<void>((resolve) => {
@@ -162,6 +172,15 @@ describe("Relay comprehensive regression suite", () => {
       expect(okRes.status).toBe(200);
       expect(okRes.body.proxiedPath).toBe("/api/providers");
       expect(receivedToken).toBe("proxy-secret");
+
+      const postRes = await request(proxyApp)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" });
+      expect(postRes.status).toBe(200);
+      expect(postRes.body.proxiedPath).toBe("/api/inspect");
+      expect(JSON.parse(postRes.body.echoed)).toEqual({
+        url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      });
 
       const redirectRes = await request(proxyApp).get("/api/downloads/job-42/file?inline=1");
       expect(redirectRes.status).toBe(302);

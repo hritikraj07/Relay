@@ -14,6 +14,13 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function normalizeWorkerUrl(raw: string | undefined): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return withScheme.replace(/\/+$/, "").replace(/\/api$/i, "");
+}
+
 export const config = {
   port: parsePositiveInt(process.env.PORT, 3001),
   host: (
@@ -21,7 +28,7 @@ export const config = {
     (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1")
   ).trim(),
   nodeEnv: process.env.NODE_ENV || "development",
-  workerUrl: (process.env.WORKER_URL || "").trim().replace(/\/+$/, ""),
+  workerUrl: normalizeWorkerUrl(process.env.WORKER_URL),
   workerAuthToken: (process.env.WORKER_AUTH_TOKEN || "").trim(),
   ytdlpPath: (process.env.YTDLP_PATH || "").trim(),
   galleryDlPath: (process.env.GALLERY_DL_PATH || "").trim(),

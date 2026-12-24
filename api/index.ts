@@ -172,7 +172,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         ok: false,
         code: "WORKER_NOT_CONFIGURED",
         message:
-          "WORKER_URL is not configured in Vercel Production environment variables. Local binary extraction is disabled on Vercel.",
+          "WORKER_URL is not configured in Vercel Production environment variables. Add WORKER_URL (your deployed Docker worker HTTPS URL) and WORKER_AUTH_TOKEN in Vercel Project Settings -> Environment Variables (Production), then redeploy.",
       })
     );
     return;

@@ -1,15 +1,6 @@
 FROM node:22-bookworm-slim
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    NODE_ENV=production \
-    HOST=0.0.0.0 \
-    PORT=3001 \
-    DATA_DIR=/data/state \
-    TEMP_DIR=/tmp/relay-media \
-    YTDLP_PATH=/usr/local/bin/yt-dlp \
-    GALLERY_DL_PATH=/usr/local/bin/gallery-dl \
-    FFMPEG_PATH=/usr/bin/ffmpeg \
-    FFPROBE_PATH=/usr/bin/ffprobe
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -27,14 +18,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --include=dev
 
 COPY . .
-RUN npm run build && mkdir -p /data/state /tmp/relay-media
+RUN npm run build && npm prune --omit=dev && mkdir -p /data/state /tmp/relay-media
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3001 \
+    DATA_DIR=/data/state \
+    TEMP_DIR=/tmp/relay-media \
+    YTDLP_PATH=/usr/local/bin/yt-dlp \
+    GALLERY_DL_PATH=/usr/local/bin/gallery-dl \
+    FFMPEG_PATH=/usr/bin/ffmpeg \
+    FFPROBE_PATH=/usr/bin/ffprobe
 
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3001/api/health || exit 1
+  CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-3001}/api/health" || exit 1'
 
 CMD ["node", "dist-server/server/index.js"]

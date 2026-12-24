@@ -1,15 +1,6 @@
 FROM node:22-bookworm-slim
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    NODE_ENV=production \
-    HOST=0.0.0.0 \
-    PORT=3001 \
-    DATA_DIR=/data/state \
-    TEMP_DIR=/tmp/relay-media \
-    YTDLP_PATH=/usr/local/bin/yt-dlp \
-    GALLERY_DL_PATH=/usr/local/bin/gallery-dl \
-    FFMPEG_PATH=/usr/bin/ffmpeg \
-    FFPROBE_PATH=/usr/bin/ffprobe
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -27,13 +18,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY package.json package-lock.json tsconfig.server.json ./
-RUN npm ci
+RUN npm ci --include=dev
 
 COPY server ./server
 COPY shared ./shared
 COPY worker ./worker
 
-RUN npx tsc -p worker/tsconfig.json && mkdir -p /data/state /tmp/relay-media
+RUN npx tsc -p worker/tsconfig.json && npm prune --omit=dev && mkdir -p /data/state /tmp/relay-media
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3001 \
+    DATA_DIR=/data/state \
+    TEMP_DIR=/tmp/relay-media \
+    YTDLP_PATH=/usr/local/bin/yt-dlp \
+    GALLERY_DL_PATH=/usr/local/bin/gallery-dl \
+    FFMPEG_PATH=/usr/bin/ffmpeg \
+    FFPROBE_PATH=/usr/bin/ffprobe
 
 EXPOSE 3001
 

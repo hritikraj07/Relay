@@ -59,7 +59,7 @@ function getFormatSizeText(
       return `~${formatBytes(estBytes)}`;
     }
   }
-  return "Size unavailable";
+  return "Unavailable";
 }
 
 function pickInitialVideoFormat(
@@ -377,6 +377,12 @@ export function FormatSelectorPanel({
                   </dd>
                 </div>
                 <div>
+                  <dt className="text-[var(--muted-foreground)]">Duration</dt>
+                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
+                    {formatDuration(media.durationSeconds)}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-[var(--muted-foreground)]">Estimated size</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
                     {getFormatSizeText(
@@ -534,6 +540,12 @@ export function FormatSelectorPanel({
                   </dd>
                 </div>
                 <div>
+                  <dt className="text-[var(--muted-foreground)]">Duration</dt>
+                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
+                    {formatDuration(media.durationSeconds)}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-[var(--muted-foreground)]">Estimated size</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
                     {getFormatSizeText(
@@ -580,10 +592,23 @@ export function FormatSelectorPanel({
       <div className="mt-5 flex flex-col gap-3 border-t border-[var(--border)] pt-4">
         {selectionSummaryText ? (
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
-            <span>Selected</span>
-            <span className="font-mono-data font-medium text-[var(--foreground)]">
+            <span className="font-mono-data text-[var(--foreground)]">
               {selectionSummaryText}
             </span>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
+              <span>
+                Duration:{" "}
+                <strong className="font-medium text-[var(--foreground)]">
+                  {formatDuration(media.durationSeconds)}
+                </strong>
+              </span>
+              <span>
+                Estimated file size:{" "}
+                <strong className="font-mono-data font-medium text-[var(--foreground)]">
+                  {selectedSizeText}
+                </strong>
+              </span>
+            </div>
           </div>
         ) : null}
 
@@ -668,7 +693,7 @@ export function FormatSelectorPanel({
 
             {activeJob.status === "completed" && activeJob.fileSizeBytes ? (
               <p className="text-xs text-[var(--muted-foreground)] tabular-nums">
-                Final file size:{" "}
+                Downloaded size:{" "}
                 <span className="font-mono-data font-medium text-[var(--foreground)]">
                   {formatBytes(activeJob.fileSizeBytes)}
                 </span>

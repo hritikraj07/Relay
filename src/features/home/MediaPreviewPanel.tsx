@@ -59,12 +59,10 @@ export function MediaPreviewPanel({
             </span>
           ) : null}
 
-          {media.durationSeconds !== null ? (
-            <span className="inline-flex items-center gap-1.5 tabular-nums">
-              <Clock className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{formatDuration(media.durationSeconds)}</span>
-            </span>
-          ) : null}
+          <span className="inline-flex items-center gap-1.5 tabular-nums">
+            <Clock className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Duration: {formatDuration(media.durationSeconds)}</span>
+          </span>
 
           <a
             href={media.sourceUrl}

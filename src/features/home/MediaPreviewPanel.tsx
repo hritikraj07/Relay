@@ -1,8 +1,7 @@
-import { Clock, ExternalLink, User } from "lucide-react";
+import { ExternalLink, User } from "lucide-react";
 import type { MediaMetadata, ResolvedMediaReference } from "@shared/types";
 import { MediaThumbnail } from "@/components/MediaThumbnail";
 import { Badge } from "@/components/ui/badge";
-import { formatDuration } from "@/lib/format";
 
 interface MediaPreviewPanelProps {
   media: MediaMetadata;
@@ -58,11 +57,6 @@ export function MediaPreviewPanel({
               <span className="truncate">{media.creator}</span>
             </span>
           ) : null}
-
-          <span className="inline-flex items-center gap-1.5 tabular-nums">
-            <Clock className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>Duration: {formatDuration(media.durationSeconds)}</span>
-          </span>
 
           <a
             href={media.sourceUrl}

@@ -224,7 +224,7 @@ export function FormatSelectorPanel({
         media.durationSeconds
       );
     }
-    return "Size unavailable";
+    return "Unavailable";
   }, [media.durationSeconds, selectedAudio, selectedTab, selectedVideo]);
 
   const selectionSummaryText = useMemo(() => {
@@ -363,7 +363,7 @@ export function FormatSelectorPanel({
                 </div>
               </div>
 
-              <dl className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs sm:grid-cols-4">
+              <dl className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs sm:grid-cols-3">
                 <div>
                   <dt className="text-[var(--muted-foreground)]">Resolution</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
@@ -377,24 +377,9 @@ export function FormatSelectorPanel({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[var(--muted-foreground)]">Duration</dt>
-                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {formatDuration(media.durationSeconds)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[var(--muted-foreground)]">Estimated size</dt>
-                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {getFormatSizeText(
-                      selectedVideo.filesizeBytes,
-                      selectedVideo.filesizeEstimated
-                    )}
-                  </dd>
-                </div>
-                <div>
                   <dt className="text-[var(--muted-foreground)]">Frame rate</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {selectedVideo.fps ? `${selectedVideo.fps} FPS` : "Not reported"}
+                    {selectedVideo.fps ? `${selectedVideo.fps} FPS` : "Unavailable"}
                   </dd>
                 </div>
 
@@ -403,7 +388,7 @@ export function FormatSelectorPanel({
                     <div>
                       <dt className="text-[var(--muted-foreground)]">Video codec</dt>
                       <dd className="mt-0.5 font-mono-data text-[var(--foreground)]">
-                        {selectedVideo.videoCodec || "Not reported"}
+                        {selectedVideo.videoCodec || "Unavailable"}
                       </dd>
                     </div>
                     <div>
@@ -417,7 +402,7 @@ export function FormatSelectorPanel({
                       <dd className="mt-0.5 font-mono-data text-[var(--foreground)]">
                         {selectedVideo.width && selectedVideo.height
                           ? `${selectedVideo.width}x${selectedVideo.height}`
-                          : "Not reported"}
+                          : "Unavailable"}
                       </dd>
                     </div>
                     <div>
@@ -518,7 +503,7 @@ export function FormatSelectorPanel({
                 </div>
               </div>
 
-              <dl className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs sm:grid-cols-4">
+              <dl className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs sm:grid-cols-2">
                 <div>
                   <dt className="text-[var(--muted-foreground)]">Format</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)]">
@@ -533,36 +518,13 @@ export function FormatSelectorPanel({
                       : "Source variable"}
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-[var(--muted-foreground)]">Duration</dt>
-                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {media.durationSeconds ? formatDuration(media.durationSeconds) : "Not reported"}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[var(--muted-foreground)]">Duration</dt>
-                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {formatDuration(media.durationSeconds)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[var(--muted-foreground)]">Estimated size</dt>
-                  <dd className="mt-0.5 font-medium text-[var(--foreground)] tabular-nums">
-                    {getFormatSizeText(
-                      selectedAudio.filesizeBytes,
-                      selectedAudio.filesizeEstimated,
-                      selectedAudio.bitrateKbps,
-                      media.durationSeconds
-                    )}
-                  </dd>
-                </div>
 
                 {showTechnical ? (
                   <>
                     <div>
                       <dt className="text-[var(--muted-foreground)]">Codec</dt>
                       <dd className="mt-0.5 font-mono-data text-[var(--foreground)]">
-                        {selectedAudio.codec || "Not reported"}
+                        {selectedAudio.codec || "Unavailable"}
                       </dd>
                     </div>
                     <div>
@@ -603,7 +565,7 @@ export function FormatSelectorPanel({
                 </strong>
               </span>
               <span>
-                Estimated file size:{" "}
+                Estimated size:{" "}
                 <strong className="font-mono-data font-medium text-[var(--foreground)]">
                   {selectedSizeText}
                 </strong>

@@ -12,6 +12,7 @@ import type {
 } from "../../shared/types.js";
 import { config } from "../config/env.js";
 import { safeFetch } from "../security/ssrf.js";
+import { parseDurationSeconds } from "../utils/duration.js";
 import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
@@ -181,10 +182,20 @@ export const directMediaProvider: MediaProvider = {
         { timeoutMs: 12000, signal }
       );
       if (probe.exitCode === 0 && probe.stdout.trim()) {
-        const data = JSON.parse(probe.stdout) as ProbeOutput;
-        if (data.format?.duration) {
-          const d = Math.round(Number.parseFloat(data.format.duration));
-          if (Number.isFinite(d) && d > 0) durationSeconds = d;
+        const data = JSON.parse(probe.stdout) as ProbeOutput & {
+          streams?: Array<ProbeStream & { duration?: string }>;
+        };
+        const fmtDuration = parseDurationSeconds(data.format?.duration);
+        if (fmtDuration !== null) {
+          durationSeconds = fmtDuration;
+        } else {
+          for (const st of data.streams || []) {
+            const stDuration = parseDurationSeconds(st.duration);
+            if (stDuration !== null) {
+              durationSeconds = stDuration;
+              break;
+            }
+          }
         }
         if (!probedSize && data.format?.size) {
           const s = Number.parseInt(data.format.size, 10);

@@ -11,6 +11,7 @@ import type {
 } from "../../shared/types.js";
 import { config } from "../config/env.js";
 import { safeFetch } from "../security/ssrf.js";
+import { parseDurationSeconds } from "../utils/duration.js";
 import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
@@ -132,9 +133,9 @@ export const archiveOrgProvider: MediaProvider = {
       const lower = file.name.toLowerCase();
       const sizeNum = file.size ? Number.parseInt(file.size, 10) : null;
       const validSize = sizeNum && Number.isFinite(sizeNum) ? sizeNum : null;
-      const lenNum = file.length ? Number.parseFloat(file.length) : null;
-      if (lenNum && Number.isFinite(lenNum) && lenNum > 0 && durationSeconds === null) {
-        durationSeconds = Math.round(lenNum);
+      const parsedLen = parseDurationSeconds(file.length);
+      if (parsedLen !== null && durationSeconds === null) {
+        durationSeconds = parsedLen;
       }
 
       if (!thumbnailUrl && (lower.endsWith(".jpg") || lower.endsWith(".png"))) {

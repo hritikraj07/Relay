@@ -10,6 +10,8 @@ import type {
   VideoFormatOption,
 } from "../../shared/types.js";
 import { config } from "../config/env.js";
+import { validateAndNormalizeExternalUrl } from "../security/ssrf.js";
+import { parseDurationSeconds } from "../utils/duration.js";
 import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
@@ -18,17 +20,23 @@ import type { PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
 interface YtDlpRawFormat {
   format_id?: string;
   ext?: string;
+  url?: string;
+  video_ext?: string;
+  audio_ext?: string;
   vcodec?: string;
   acodec?: string;
   width?: number | null;
   height?: number | null;
   fps?: number | null;
+  vbr?: number | null;
   abr?: number | null;
   tbr?: number | null;
+  duration?: number | null;
   filesize?: number | null;
   filesize_approx?: number | null;
   protocol?: string;
   format_note?: string;
+  http_headers?: Record<string, string>;
 }
 
 export interface YtDlpInfoJson {
@@ -39,11 +47,119 @@ export interface YtDlpInfoJson {
   artist?: string;
   creator?: string;
   duration?: number | null;
+  duration_string?: string | null;
   thumbnail?: string | null;
   webpage_url?: string;
+  filesize?: number | null;
+  filesize_approx?: number | null;
+  tbr?: number | null;
   is_live?: boolean;
   drm?: boolean;
+  requested_formats?: YtDlpRawFormat[];
   formats?: YtDlpRawFormat[];
+}
+
+interface EfgMetadata {
+  duration_s?: number;
+  bitrate?: number;
+}
+
+function parseEfgMetadata(rawUrl: string | undefined): EfgMetadata | null {
+  if (!rawUrl) return null;
+  try {
+    const efg = new URL(rawUrl).searchParams.get("efg");
+    if (!efg) return null;
+    const decoded = Buffer.from(efg, "base64").toString("utf8");
+    const parsed = JSON.parse(decoded) as EfgMetadata;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveYtDlpDurationSeconds(info: YtDlpInfoJson): number | null {
+  const direct =
+    parseDurationSeconds(info.duration) ?? parseDurationSeconds(info.duration_string);
+  if (direct !== null) return direct;
+
+  const candidates = [...(info.requested_formats || []), ...(info.formats || [])];
+  for (const f of candidates) {
+    const fromFmt = parseDurationSeconds(f.duration);
+    if (fromFmt !== null) return fromFmt;
+  }
+  for (const f of candidates) {
+    const efg = parseEfgMetadata(f.url);
+    const fromEfg = parseDurationSeconds(efg?.duration_s);
+    if (fromEfg !== null) return fromEfg;
+  }
+  return null;
+}
+
+function resolveFormatBitrateKbps(f: YtDlpRawFormat): number | null {
+  if (typeof f.tbr === "number" && Number.isFinite(f.tbr) && f.tbr > 0) return f.tbr;
+  const combined =
+    (typeof f.vbr === "number" && Number.isFinite(f.vbr) && f.vbr > 0 ? f.vbr : 0) +
+    (typeof f.abr === "number" && Number.isFinite(f.abr) && f.abr > 0 ? f.abr : 0);
+  if (combined > 0) return combined;
+  const efg = parseEfgMetadata(f.url);
+  if (typeof efg?.bitrate === "number" && Number.isFinite(efg.bitrate) && efg.bitrate > 0) {
+    return efg.bitrate / 1000;
+  }
+  return null;
+}
+
+function resolveFormatSize(
+  f: YtDlpRawFormat,
+  requestedById: Map<string, YtDlpRawFormat>,
+  duration: number | null
+): { bytes: number | null; estimated: boolean } {
+  const reqMatch = f.format_id ? requestedById.get(f.format_id) : undefined;
+  const exact = f.filesize ?? reqMatch?.filesize ?? null;
+  if (typeof exact === "number" && Number.isFinite(exact) && exact > 0) {
+    return { bytes: exact, estimated: false };
+  }
+  const approx = f.filesize_approx ?? reqMatch?.filesize_approx ?? null;
+  if (typeof approx === "number" && Number.isFinite(approx) && approx > 0) {
+    return { bytes: approx, estimated: true };
+  }
+  const bitrateKbps = resolveFormatBitrateKbps(f) ?? (reqMatch ? resolveFormatBitrateKbps(reqMatch) : null);
+  if (bitrateKbps && duration && duration > 0) {
+    const est = Math.round(((bitrateKbps * 1000) / 8) * duration);
+    if (Number.isFinite(est) && est > 0) {
+      return { bytes: est, estimated: true };
+    }
+  }
+  return { bytes: null, estimated: false };
+}
+
+async function probeMissingDurationViaFfprobe(
+  info: YtDlpInfoJson,
+  signal?: AbortSignal
+): Promise<number | null> {
+  const candidates = [...(info.requested_formats || []), ...(info.formats || [])];
+  const probeTarget = candidates.find(
+    (f) => f.url && /^https?:\/\//i.test(f.url) && (f.protocol === "https" || f.protocol === "http" || !f.protocol)
+  );
+  if (!probeTarget?.url) return null;
+
+  try {
+    const safeUrl = await validateAndNormalizeExternalUrl(probeTarget.url);
+    const args = ["-v", "quiet", "-print_format", "json", "-show_format"];
+    const referer = probeTarget.http_headers?.Referer;
+    if (referer && /^https?:\/\//i.test(referer) && !/[\r\n]/.test(referer)) {
+      args.push("-headers", `Referer: ${referer}\r\n`);
+    }
+    args.push(safeUrl.toString());
+
+    const probe = await runSafeBinary("ffprobe", args, { timeoutMs: 8000, signal });
+    if (probe.exitCode === 0 && probe.stdout.trim()) {
+      const data = JSON.parse(probe.stdout) as { format?: { duration?: string } };
+      return parseDurationSeconds(data.format?.duration);
+    }
+  } catch {
+    // Graceful fallback if remote CDN blocks byte-range ffprobe
+  }
+  return null;
 }
 
 const QUALITY_LABELS: Record<number, string> = {
@@ -260,6 +376,16 @@ export async function inspectWithYtDlp(
     );
   }
 
+  const resolvedDuration = resolveYtDlpDurationSeconds(parsed);
+  if (resolvedDuration !== null) {
+    parsed.duration = resolvedDuration;
+  } else {
+    const probedDuration = await probeMissingDurationViaFfprobe(parsed, signal);
+    if (probedDuration !== null) {
+      parsed.duration = probedDuration;
+    }
+  }
+
   if (
     typeof parsed.duration === "number" &&
     parsed.duration > config.maxDurationSeconds
@@ -285,6 +411,11 @@ export function buildYtDlpMetadata(params: {
   allowAudio: boolean;
 }): MediaMetadata {
   const { info, providerId, providerName, sourceUrl, normalizedUrl, allowVideo, allowAudio } = params;
+  const duration = resolveYtDlpDurationSeconds(info);
+  const requestedById = new Map<string, YtDlpRawFormat>();
+  for (const rf of info.requested_formats || []) {
+    if (rf.format_id) requestedById.set(rf.format_id, rf);
+  }
   const rawFormats = (info.formats || []).filter(
     (f) => f.format_id && f.ext !== "mhtml" && f.protocol !== "mhtml"
   );
@@ -333,7 +464,9 @@ export function buildYtDlpMetadata(params: {
       const aScore = (a.ext === "mp4" ? 2 : 0) + aHasAudio + aCodecBonus;
       const bScore = (b.ext === "mp4" ? 2 : 0) + bHasAudio + bCodecBonus;
       if (bScore !== aScore) return bScore - aScore;
-      return (b.fps || 0) - (a.fps || 0);
+      const fpsDiff = (b.fps || 0) - (a.fps || 0);
+      if (fpsDiff !== 0) return fpsDiff;
+      return (resolveFormatBitrateKbps(b) || 0) - (resolveFormatBitrateKbps(a) || 0);
     });
 
     for (const f of rawVideo) {
@@ -354,25 +487,23 @@ export function buildYtDlpMetadata(params: {
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
-      const rawVSize = f.filesize ?? f.filesize_approx ?? null;
-      const vSize =
-        rawVSize ??
-        (f.tbr && info.duration && info.duration > 0
-          ? Math.round(((f.tbr * 1000) / 8) * info.duration)
-          : null);
-      const rawASize = matchedAudio
-        ? matchedAudio.filesize ?? matchedAudio.filesize_approx ?? null
-        : 0;
-      const aSize =
-        rawASize ??
-        (matchedAudio?.tbr && info.duration && info.duration > 0
-          ? Math.round(((matchedAudio.tbr * 1000) / 8) * info.duration)
-          : null);
-      const totalSize =
-        typeof vSize === "number" && typeof aSize === "number" ? vSize + aSize : vSize;
-      const isEstimated =
-        f.filesize == null &&
-        (vSize != null || matchedAudio?.filesize == null);
+      const vSize = resolveFormatSize(f, requestedById, duration);
+      const aSize = matchedAudio
+        ? resolveFormatSize(matchedAudio, requestedById, duration)
+        : { bytes: 0, estimated: false };
+
+      let totalSize: number | null = null;
+      let isEstimated = false;
+      if (vSize.bytes !== null && aSize.bytes !== null) {
+        totalSize = vSize.bytes + aSize.bytes;
+        isEstimated = vSize.estimated || aSize.estimated;
+      } else if (vSize.bytes !== null) {
+        totalSize = vSize.bytes;
+        isEstimated = true;
+      } else if (matchedAudio && aSize.bytes !== null && aSize.bytes > 0) {
+        totalSize = null;
+        isEstimated = false;
+      }
 
       if (typeof totalSize === "number" && totalSize > config.maxFileSizeBytes) {
         continue;
@@ -408,9 +539,8 @@ export function buildYtDlpMetadata(params: {
   if (allowAudio) {
     const sourceAudio = bestAudioAny;
     const sourceBitrate = sourceAudio
-      ? Math.round(sourceAudio.abr || sourceAudio.tbr || 0) || null
+      ? Math.round(sourceAudio.abr || resolveFormatBitrateKbps(sourceAudio) || 0) || null
       : null;
-    const duration = typeof info.duration === "number" ? info.duration : null;
 
     if (sourceAudio?.format_id) {
       const origExt = (sourceAudio.ext || "m4a").toLowerCase();
@@ -419,12 +549,7 @@ export function buildYtDlpMetadata(params: {
           ? (origExt === "webm" ? "opus" : origExt)
           : "original";
 
-      const sourceAudioSize =
-        sourceAudio.filesize ??
-        sourceAudio.filesize_approx ??
-        (sourceAudio.tbr && duration && duration > 0
-          ? Math.round(((sourceAudio.tbr * 1000) / 8) * duration)
-          : null);
+      const resolvedAudioSize = resolveFormatSize(sourceAudio, requestedById, duration);
 
       audioFormats.push({
         id: `orig:${sourceAudio.format_id}:${origExt}`,
@@ -434,8 +559,8 @@ export function buildYtDlpMetadata(params: {
         bitrateKbps: sourceBitrate,
         sourceBitrateKbps: sourceBitrate,
         isTranscoded: false,
-        filesizeBytes: sourceAudioSize,
-        filesizeEstimated: sourceAudio.filesize == null && sourceAudioSize != null,
+        filesizeBytes: resolvedAudioSize.bytes,
+        filesizeEstimated: resolvedAudioSize.estimated,
       });
     }
 
@@ -501,10 +626,7 @@ export function buildYtDlpMetadata(params: {
   }
 
   const creator = info.uploader || info.channel || info.artist || info.creator || null;
-  const durationSeconds =
-    typeof info.duration === "number" && info.duration > 0
-      ? Math.round(info.duration)
-      : null;
+  const durationSeconds = duration;
 
   const mediaType: MediaMetadata["mediaType"] =
     videoFormats.length > 0 && audioFormats.length > 0

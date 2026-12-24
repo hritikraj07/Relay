@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { config } from "../server/config/env.js";
@@ -24,11 +25,53 @@ const HOP_BY_HOP_HEADERS = new Set([
   "host",
 ]);
 
+function tryRedirectSignedFile(req: IncomingMessage, res: ServerResponse, reqUrl: string): boolean {
+  if ((req.method || "GET").toUpperCase() !== "GET") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(reqUrl, "http://localhost");
+  } catch {
+    return false;
+  }
+
+  const match = parsed.pathname.match(/^\/api\/downloads\/([^/]+)\/file$/);
+  if (!match) return false;
+
+  const jobId = decodeURIComponent(match[1]);
+  const target = new URL(`${config.workerUrl}/api/downloads/${encodeURIComponent(jobId)}/file`);
+  const inline = parsed.searchParams.get("inline");
+  if (inline) {
+    target.searchParams.set("inline", inline);
+  }
+
+  if (config.workerAuthToken) {
+    const expires = Date.now() + 5 * 60 * 1000;
+    const sig = crypto
+      .createHmac("sha256", config.workerAuthToken)
+      .update(`${jobId}:${expires}`)
+      .digest("hex");
+    target.searchParams.set("expires", String(expires));
+    target.searchParams.set("sig", sig);
+  }
+
+  res.statusCode = 302;
+  res.setHeader("Location", target.toString());
+  res.setHeader("Cache-Control", "no-store");
+  res.end();
+  return true;
+}
+
 async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const reqUrl = req.url || "/api/health";
   if (!reqUrl.startsWith("/api")) {
     res.statusCode = 404;
     res.end("Not found");
+    return;
+  }
+
+  // Redirect binary file downloads & inline media playback directly to the worker
+  // using a short-lived HMAC signature so large files bypass Vercel's 4.5 MB payload limit.
+  if (tryRedirectSignedFile(req, res, reqUrl)) {
     return;
   }
 
@@ -61,10 +104,12 @@ async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise
     } as RequestInit & { duplex?: "half" });
 
     res.statusCode = upstream.status;
+    const wasCompressed = upstream.headers.has("content-encoding");
     upstream.headers.forEach((value, key) => {
-      if (!HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
-        res.setHeader(key, value);
-      }
+      const lower = key.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lower)) return;
+      if (wasCompressed && (lower === "content-encoding" || lower === "content-length")) return;
+      res.setHeader(key, value);
     });
 
     if (!upstream.body) {
@@ -72,7 +117,9 @@ async function proxyToWorker(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const nodeStream = Readable.fromWeb(upstream.body as unknown as import("node:stream/web").ReadableStream);
+    const nodeStream = Readable.fromWeb(
+      upstream.body as unknown as import("node:stream/web").ReadableStream
+    );
     nodeStream.on("error", () => {
       if (!res.writableEnded) res.end();
     });

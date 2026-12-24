@@ -25,7 +25,17 @@ export function createApp() {
       contentSecurityPolicy: false,
     })
   );
-  app.use(cors({ origin: true }));
+  app.use(
+    cors({
+      origin: true,
+      exposedHeaders: [
+        "Content-Disposition",
+        "Content-Length",
+        "Content-Range",
+        "Accept-Ranges",
+      ],
+    })
+  );
   app.use(express.json({ limit: "64kb" }));
 
   if (config.workerAuthToken) {
@@ -35,6 +45,31 @@ export function createApp() {
         next();
         return;
       }
+
+      // Allow short-lived HMAC-signed file download/playback requests from the browser
+      const fileMatch = req.method === "GET" && req.path.match(/^\/downloads\/([^/]+)\/file$/);
+      if (fileMatch) {
+        const sig = typeof req.query.sig === "string" ? req.query.sig : "";
+        const expiresRaw = typeof req.query.expires === "string" ? req.query.expires : "";
+        const expires = Number.parseInt(expiresRaw, 10);
+        if (sig && Number.isFinite(expires) && expires > Date.now()) {
+          const jobId = decodeURIComponent(fileMatch[1]);
+          const expectedSig = crypto
+            .createHmac("sha256", config.workerAuthToken)
+            .update(`${jobId}:${expires}`)
+            .digest("hex");
+          const sigBuf = Buffer.from(sig, "utf8");
+          const expectedSigBuf = Buffer.from(expectedSig, "utf8");
+          if (
+            sigBuf.length === expectedSigBuf.length &&
+            crypto.timingSafeEqual(sigBuf, expectedSigBuf)
+          ) {
+            next();
+            return;
+          }
+        }
+      }
+
       const provided = req.header("x-worker-token") || "";
       const providedBuf = Buffer.from(provided, "utf8");
       if (

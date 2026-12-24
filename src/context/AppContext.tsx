@@ -201,6 +201,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       es.onerror = () => {
         es.close();
         eventSourcesRef.current.delete(jobId);
+
+        const pollTimer = setInterval(() => {
+          void fetchDownloads()
+            .then((list) => {
+              setJobs(list);
+              const target = list.find((j) => j.id === jobId);
+              if (!target) {
+                clearInterval(pollTimer);
+                return;
+              }
+              if (
+                target.status === "download_ready" &&
+                sessionInitiatedRef.current.has(target.id) &&
+                !autoSaveTriggeredRef.current.has(target.id)
+              ) {
+                autoSaveTriggeredRef.current.add(target.id);
+                triggerBrowserSave(target);
+              }
+              if (
+                target.status === "completed" ||
+                target.status === "failed" ||
+                target.status === "cancelled" ||
+                target.status === "download_ready"
+              ) {
+                clearInterval(pollTimer);
+              }
+            })
+            .catch(() => {});
+        }, 2000);
       };
     },
     [triggerBrowserSave, upsertJob]

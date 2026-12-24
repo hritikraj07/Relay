@@ -87,6 +87,22 @@ export async function startDownloadJob(input: StartDownloadInput): Promise<Downl
     return jobStore.toPublicJob(duplicate);
   }
 
+  const activeCount = jobStore.listAllInternalJobs().filter(
+    (j) =>
+      j.status === "queued" ||
+      j.status === "preparing_media" ||
+      j.status === "processing" ||
+      j.status === "browser_saving" ||
+      j.status === "downloading"
+  ).length;
+  if (activeCount >= config.maxConcurrentDownloads) {
+    throw new AppError(
+      "RATE_LIMITED",
+      `Maximum concurrent downloads (${config.maxConcurrentDownloads}) reached. Wait for an active download to finish or cancel one.`,
+      429
+    );
+  }
+
   const container =
     input.mediaKind === "video"
       ? videoFormat!.container === "unknown"

@@ -4,6 +4,7 @@ node_modules/
 # Build outputs
 dist/
 dist-server/
+dist-worker/
 
 # Runtime & temp data
 .data/

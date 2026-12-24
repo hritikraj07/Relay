@@ -32,7 +32,7 @@ const PREFS_KEY = "relay_preferences_v1";
 const THEME_KEY = "relay_theme";
 
 const DEFAULT_PREFERENCES: UserPreferences = {
-  theme: "system",
+  theme: "light",
   defaultMediaType: "video",
   defaultVideoContainer: "mp4",
   defaultAudioFormat: "mp3",

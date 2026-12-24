@@ -39,7 +39,7 @@ function AppShell() {
       <main
         id="main-content"
         tabIndex={-1}
-        className="flex-1 px-4 pb-24 pt-6 sm:px-6 md:pb-12 md:pt-8"
+        className="flex-1 px-4 pb-12 pt-6 sm:px-6 md:pt-8"
       >
         <Suspense fallback={<RouteFallback />}>
           <Routes>

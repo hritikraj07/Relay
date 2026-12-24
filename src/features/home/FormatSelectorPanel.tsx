@@ -11,14 +11,6 @@ import type {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   formatBytes,
@@ -27,6 +19,7 @@ import {
   formatSpeed,
   getProcessingStateLabel,
 } from "@/lib/format";
+import { cn } from "@/lib/utils";
 
 interface FormatSelectorPanelProps {
   media: MediaMetadata;
@@ -37,6 +30,13 @@ interface FormatSelectorPanelProps {
   onCancelJob: (jobId: string) => void;
   onRetryJob: (jobId: string) => void;
   onSaveReadyFile: (job: DownloadJob) => void;
+}
+
+function formatContainerLabel(container: string): string {
+  if (container === "webm") return "WebM";
+  if (container === "original") return "Original";
+  if (container === "unknown") return "Auto";
+  return container.toUpperCase();
 }
 
 function pickInitialVideoFormat(
@@ -122,6 +122,59 @@ export function FormatSelectorPanel({
     [media.audioFormats, selectedAudioId]
   );
 
+  const videoContainers = useMemo(() => {
+    const seen = new Set<VideoFormatOption["container"]>();
+    for (const fmt of media.videoFormats) {
+      seen.add(fmt.container);
+    }
+    return Array.from(seen);
+  }, [media.videoFormats]);
+
+  const activeVideoContainer = selectedVideo?.container ?? videoContainers[0] ?? "mp4";
+
+  const filteredVideoFormats = useMemo(
+    () => media.videoFormats.filter((f) => f.container === activeVideoContainer),
+    [media.videoFormats, activeVideoContainer]
+  );
+
+  const audioContainers = useMemo(() => {
+    const seen = new Set<AudioFormatOption["container"]>();
+    for (const fmt of media.audioFormats) {
+      seen.add(fmt.container);
+    }
+    return Array.from(seen);
+  }, [media.audioFormats]);
+
+  const activeAudioContainer = selectedAudio?.container ?? audioContainers[0] ?? "mp3";
+
+  const filteredAudioFormats = useMemo(
+    () => media.audioFormats.filter((f) => f.container === activeAudioContainer),
+    [media.audioFormats, activeAudioContainer]
+  );
+
+  const handleSelectVideoContainer = (container: VideoFormatOption["container"]) => {
+    const candidates = media.videoFormats.filter((f) => f.container === container);
+    if (candidates.length === 0) return;
+    const currentHeight = selectedVideo?.resolutionHeight ?? null;
+    const matched =
+      currentHeight !== null
+        ? candidates.find((f) => f.resolutionHeight === currentHeight) ??
+          candidates.find((f) => (f.resolutionHeight ?? 0) <= currentHeight)
+        : undefined;
+    setSelectedVideoId((matched ?? candidates[0]).id);
+  };
+
+  const handleSelectAudioContainer = (container: AudioFormatOption["container"]) => {
+    const candidates = media.audioFormats.filter((f) => f.container === container);
+    if (candidates.length === 0) return;
+    const currentBitrate = selectedAudio?.bitrateKbps ?? null;
+    const matched =
+      currentBitrate !== null
+        ? candidates.find((f) => f.bitrateKbps === currentBitrate)
+        : undefined;
+    setSelectedAudioId((matched ?? candidates[0]).id);
+  };
+
   const isJobRunning = Boolean(
     activeJob &&
       (activeJob.status === "queued" ||
@@ -135,7 +188,7 @@ export function FormatSelectorPanel({
 
   const actionButtonText = useMemo(() => {
     if (selectedTab === "video" && selectedVideo) {
-      return `Download ${selectedVideo.container.toUpperCase()} (${selectedVideo.label})`;
+      return `Download ${formatContainerLabel(selectedVideo.container)} (${selectedVideo.label})`;
     }
     if (selectedTab === "audio" && selectedAudio) {
       return `Download ${selectedAudio.label}`;
@@ -182,32 +235,77 @@ export function FormatSelectorPanel({
         <TabsContent value="video">
           {selectedVideo ? (
             <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="video-quality-select"
-                  className="text-xs font-medium text-[var(--muted-foreground)]"
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-medium text-[var(--muted-foreground)]">
+                  File format
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Video file format"
+                  className="flex flex-wrap gap-2"
                 >
-                  Video quality and format
-                </label>
-                <Select value={selectedVideo.id} onValueChange={setSelectedVideoId}>
-                  <SelectTrigger id="video-quality-select">
-                    <SelectValue placeholder="Choose video quality" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {media.videoFormats.map((fmt) => {
-                        const sizeText = fmt.filesizeBytes
-                          ? `${fmt.filesizeEstimated ? "~" : ""}${formatBytes(fmt.filesizeBytes)}`
-                          : "Size unknown";
-                        return (
-                          <SelectItem key={fmt.id} value={fmt.id}>
-                            {`${fmt.label} · ${fmt.container.toUpperCase()} · ${sizeText}`}
-                          </SelectItem>
-                        );
-                      })}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+                  {videoContainers.map((container) => {
+                    const isSelected = container === activeVideoContainer;
+                    return (
+                      <button
+                        key={container}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => handleSelectVideoContainer(container)}
+                        className={cn(
+                          "inline-flex min-h-9 items-center justify-center rounded-[var(--radius-sm)] border px-3.5 py-1.5 text-xs font-medium transition-colors",
+                          isSelected
+                            ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
+                            : "border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] hover:bg-[var(--surface)]"
+                        )}
+                      >
+                        {formatContainerLabel(container)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-medium text-[var(--muted-foreground)]">
+                  Quality
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Video quality"
+                  className="flex flex-wrap gap-2"
+                >
+                  {filteredVideoFormats.map((fmt) => {
+                    const isSelected = fmt.id === selectedVideo.id;
+                    const sizeText = fmt.filesizeBytes
+                      ? `${fmt.filesizeEstimated ? "~" : ""}${formatBytes(fmt.filesizeBytes)}`
+                      : "Size unknown";
+                    return (
+                      <button
+                        key={fmt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => setSelectedVideoId(fmt.id)}
+                        className={cn(
+                          "flex min-h-11 flex-col items-start justify-center rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors",
+                          isSelected
+                            ? "border-[var(--primary)] bg-[var(--surface)] ring-1 ring-[var(--primary)]"
+                            : "border-[var(--border)] bg-[var(--background)] hover:bg-[var(--surface)]"
+                        )}
+                      >
+                        <span className="text-xs font-semibold text-[var(--foreground)] tabular-nums">
+                          {fmt.label}
+                        </span>
+                        <span className="mt-0.5 text-[11px] text-[var(--muted-foreground)] tabular-nums">
+                          {fmt.fps ? `${fmt.fps} FPS · ` : ""}
+                          {sizeText}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <dl className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs sm:grid-cols-4">
@@ -220,7 +318,7 @@ export function FormatSelectorPanel({
                 <div>
                   <dt className="text-[var(--muted-foreground)]">Format</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)]">
-                    {selectedVideo.container.toUpperCase()}
+                    {formatContainerLabel(selectedVideo.container)}
                   </dd>
                 </div>
                 <div>
@@ -282,39 +380,86 @@ export function FormatSelectorPanel({
         <TabsContent value="audio">
           {selectedAudio ? (
             <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="audio-quality-select"
-                  className="text-xs font-medium text-[var(--muted-foreground)]"
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-medium text-[var(--muted-foreground)]">
+                  File format
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Audio file format"
+                  className="flex flex-wrap gap-2"
                 >
-                  Audio format and quality
-                </label>
-                <Select value={selectedAudio.id} onValueChange={setSelectedAudioId}>
-                  <SelectTrigger id="audio-quality-select">
-                    <SelectValue placeholder="Choose audio format" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {media.audioFormats.map((fmt) => {
-                        const sizeText = fmt.filesizeBytes
-                          ? `${fmt.filesizeEstimated ? "~" : ""}${formatBytes(fmt.filesizeBytes)}`
-                          : "Size unknown";
-                        return (
-                          <SelectItem key={fmt.id} value={fmt.id}>
-                            {`${fmt.label} · ${sizeText}`}
-                          </SelectItem>
-                        );
-                      })}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+                  {audioContainers.map((container) => {
+                    const isSelected = container === activeAudioContainer;
+                    return (
+                      <button
+                        key={container}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => handleSelectAudioContainer(container)}
+                        className={cn(
+                          "inline-flex min-h-9 items-center justify-center rounded-[var(--radius-sm)] border px-3.5 py-1.5 text-xs font-medium transition-colors",
+                          isSelected
+                            ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
+                            : "border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] hover:bg-[var(--surface)]"
+                        )}
+                      >
+                        {formatContainerLabel(container)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-medium text-[var(--muted-foreground)]">
+                  Quality
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Audio quality"
+                  className="flex flex-wrap gap-2"
+                >
+                  {filteredAudioFormats.map((fmt) => {
+                    const isSelected = fmt.id === selectedAudio.id;
+                    const sizeText = fmt.filesizeBytes
+                      ? `${fmt.filesizeEstimated ? "~" : ""}${formatBytes(fmt.filesizeBytes)}`
+                      : "Size unknown";
+                    const qualityText = fmt.bitrateKbps
+                      ? `${fmt.bitrateKbps} kbps`
+                      : fmt.label;
+                    return (
+                      <button
+                        key={fmt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => setSelectedAudioId(fmt.id)}
+                        className={cn(
+                          "flex min-h-11 flex-col items-start justify-center rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors",
+                          isSelected
+                            ? "border-[var(--primary)] bg-[var(--surface)] ring-1 ring-[var(--primary)]"
+                            : "border-[var(--border)] bg-[var(--background)] hover:bg-[var(--surface)]"
+                        )}
+                      >
+                        <span className="text-xs font-semibold text-[var(--foreground)] tabular-nums">
+                          {qualityText}
+                        </span>
+                        <span className="mt-0.5 text-[11px] text-[var(--muted-foreground)] tabular-nums">
+                          {sizeText}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <dl className="grid grid-cols-2 gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs sm:grid-cols-4">
                 <div>
                   <dt className="text-[var(--muted-foreground)]">Format</dt>
                   <dd className="mt-0.5 font-medium text-[var(--foreground)]">
-                    {selectedAudio.container.toUpperCase()}
+                    {formatContainerLabel(selectedAudio.container)}
                   </dd>
                 </div>
                 <div>

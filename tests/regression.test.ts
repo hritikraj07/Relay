@@ -628,7 +628,7 @@ describe("Relay comprehensive regression suite", () => {
       failSpy.mockRestore();
     }
 
-    // d) Genuine removed media -> NO_DOWNLOADABLE_MEDIA (404)
+    // d) Genuine removed media -> VIDEO_UNAVAILABLE (404), NOT NO_DOWNLOADABLE_MEDIA
     const removedSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
       exitCode: 1,
       stdout: "",
@@ -639,12 +639,97 @@ describe("Relay comprehensive regression suite", () => {
         .post("/api/inspect")
         .send({ url: "https://www.youtube.com/watch?v=kJQP7kiw5Fk" });
       expect(removedRes.status).toBe(404);
-      expect(removedRes.body.code).toBe("NO_DOWNLOADABLE_MEDIA");
+      expect(removedRes.body.code).toBe("VIDEO_UNAVAILABLE");
     } finally {
       removedSpy.mockRestore();
     }
 
-    // e) yt-dlp timeout -> EXTRACTION_TIMEOUT (504)
+    // e) Curly apostrophe "This content isn’t available" retries YouTube fallback;
+    //    succeeds when fallback client resolves formats, and returns VIDEO_UNAVAILABLE if all fail
+    const contentUnavailableRecoverSpy = vi
+      .spyOn(mediaTools, "runSafeBinary")
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "",
+        stderr: "ERROR: [youtube] gxUsnW6vCzQ: Video unavailable. This content isn\u2019t available.",
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          id: "gxUsnW6vCzQ",
+          title: "Recovered Public Video",
+          duration: 59,
+          formats: [
+            {
+              format_id: "18",
+              ext: "mp4",
+              vcodec: "avc1.42001E",
+              acodec: "mp4a.40.2",
+              width: 640,
+              height: 360,
+              filesize: 1_500_000,
+            },
+          ],
+        }),
+      });
+    try {
+      const recoveredContentRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=gxUsnW6vCzQ" });
+      expect(recoveredContentRes.status).toBe(200);
+      expect(recoveredContentRes.body.media.title).toBe("Recovered Public Video");
+    } finally {
+      contentUnavailableRecoverSpy.mockRestore();
+    }
+
+    const contentUnavailableFailSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValue({
+      exitCode: 1,
+      stdout: "",
+      stderr: "ERROR: [youtube] M7lc1UVf-VE: Video unavailable. This content isn\u2019t available.",
+    });
+    try {
+      const unavailRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=M7lc1UVf-VE" });
+      expect(unavailRes.status).toBe(404);
+      expect(unavailRes.body.code).toBe("VIDEO_UNAVAILABLE");
+    } finally {
+      contentUnavailableFailSpy.mockRestore();
+    }
+
+    const thisVideoUnavailSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: "ERROR: [youtube] AAAAAAAAAAA: This video is unavailable",
+    });
+    try {
+      const unavailRes2 = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=AAAAAAAAAAA" });
+      expect(unavailRes2.status).toBe(404);
+      expect(unavailRes2.body.code).toBe("VIDEO_UNAVAILABLE");
+    } finally {
+      thisVideoUnavailSpy.mockRestore();
+    }
+
+    // f) Genuine streamless / image-only media -> NO_DOWNLOADABLE_MEDIA (404)
+    const imageOnlySpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: "ERROR: [youtube] L_jWHffIx5E: Only images are available for download.",
+    });
+    try {
+      const imgRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=L_jWHffIx5E" });
+      expect(imgRes.status).toBe(404);
+      expect(imgRes.body.code).toBe("NO_DOWNLOADABLE_MEDIA");
+    } finally {
+      imageOnlySpy.mockRestore();
+    }
+
+    // g) yt-dlp timeout -> EXTRACTION_TIMEOUT (504)
     const { AppError } = await import("../server/utils/errors.js");
     const timeoutSpy = vi
       .spyOn(mediaTools, "runSafeBinary")

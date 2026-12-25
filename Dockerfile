@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
     python3-pip \
-  && pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]" gallery-dl \
+  && pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]>=2026.12.12" gallery-dl \
   && rm -rf /var/lib/apt/lists/* \
   && yt-dlp --version \
   && gallery-dl --version \

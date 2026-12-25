@@ -224,7 +224,7 @@ function mapYtDlpError(
   capability: ProviderCapability,
   exitCode?: number
 ): AppError {
-  const lower = stderr.toLowerCase();
+  const lower = stderr.toLowerCase().replace(/[\u2018\u2019]/g, "'");
   const detail = sanitizeYtDlpStderr(stderr);
   const diagnosticDetail = detail
     ? `yt-dlp exit ${exitCode ?? "unknown"}: ${detail}`
@@ -405,7 +405,9 @@ function mapYtDlpError(
   }
   if (
     lower.includes("video unavailable") ||
+    lower.includes("video is unavailable") ||
     lower.includes("video is not available") ||
+    lower.includes("track is unavailable") ||
     lower.includes("track is not available") ||
     lower.includes("content isn't available") ||
     lower.includes("content is not available") ||
@@ -415,8 +417,8 @@ function mapYtDlpError(
     lower.includes("http error 404")
   ) {
     return new AppError(
-      "NO_DOWNLOADABLE_MEDIA",
-      "This media has been removed or contains no downloadable streams.",
+      "VIDEO_UNAVAILABLE",
+      "This video is unavailable or has been removed on the source platform.",
       404,
       capability,
       diagOpts
@@ -581,6 +583,12 @@ export async function inspectWithYtDlp(
     primaryError = err;
   }
 
+  const normalizedPrimaryDiagnostic = (
+    primaryError instanceof AppError ? primaryError.diagnosticDetail || "" : ""
+  )
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'");
+
   const shouldRetryYoutubeFallback =
     capability.id === "youtube" &&
     !signal?.aborted &&
@@ -590,7 +598,9 @@ export async function inspectWithYtDlp(
         (primaryError.code === "EXTRACTION_FAILED" ||
           primaryError.code === "PROCESSING_FAILED" ||
           primaryError.code === "ACCESS_RESTRICTED" ||
-          primaryError.code === "RATE_LIMITED"));
+          primaryError.code === "RATE_LIMITED" ||
+          (primaryError.code === "VIDEO_UNAVAILABLE" &&
+            normalizedPrimaryDiagnostic.includes("content isn't available"))));
 
   if (shouldRetryYoutubeFallback) {
     const remainingMs = totalBudgetMs - (Date.now() - startedAt);
@@ -604,7 +614,7 @@ export async function inspectWithYtDlp(
     const fallbackArgs = [
       ...baseArgs,
       "--extractor-args",
-      "youtube:player_client=tv_simply,android_vr,default",
+      "youtube:player_client=android_vr,tv_simply,default",
       "--",
       url,
     ];
@@ -1112,22 +1122,60 @@ export async function downloadWithYtDlp(
 
   args.push("-o", outputTemplate, "--", sourceUrl);
 
-  const result = await runSafeBinary("yt-dlp", args, {
-    timeoutMs: config.processTimeoutMs,
-    signal,
-    onStdoutLine: (line) => {
-      const parsed = parseProgressLine(line);
-      if (parsed) {
-        onProgress({
-          status: "processing",
-          ...parsed,
-        });
-      }
-    },
-  });
+  const runDownload = (downloadArgs: string[]) =>
+    runSafeBinary("yt-dlp", downloadArgs, {
+      timeoutMs: config.processTimeoutMs,
+      signal,
+      onStdoutLine: (line) => {
+        const parsed = parseProgressLine(line);
+        if (parsed) {
+          onProgress({
+            status: "processing",
+            ...parsed,
+          });
+        }
+      },
+    });
+
+  let result = await runDownload(args);
 
   if (result.exitCode !== 0) {
-    throw mapYtDlpError(result.stderr, capability, result.exitCode);
+    const mappedErr = mapYtDlpError(result.stderr, capability, result.exitCode);
+    const normDiag = (mappedErr.diagnosticDetail || "")
+      .toLowerCase()
+      .replace(/[\u2018\u2019]/g, "'");
+    const canRetryDownload =
+      capability.id === "youtube" &&
+      !signal.aborted &&
+      (mappedErr.code === "EXTRACTION_FAILED" ||
+        mappedErr.code === "ACCESS_RESTRICTED" ||
+        mappedErr.code === "RATE_LIMITED" ||
+        (mappedErr.code === "VIDEO_UNAVAILABLE" &&
+          normDiag.includes("content isn't available")));
+
+    if (canRetryDownload) {
+      logger.info("Retrying YouTube download with fallback player clients", {
+        stage: "ytdlp_youtube_download_fallback",
+        provider: capability.id,
+        reason: mappedErr.code,
+      });
+      const fallbackDownloadArgs = [
+        ...args.filter((a) => a !== "--remote-components" && a !== "ejs:github"),
+      ];
+      const dashDashIdx = fallbackDownloadArgs.indexOf("--");
+      fallbackDownloadArgs.splice(
+        dashDashIdx >= 0 ? dashDashIdx : fallbackDownloadArgs.length,
+        0,
+        "--extractor-args",
+        "youtube:player_client=android_vr,tv_simply,default"
+      );
+      result = await runDownload(fallbackDownloadArgs);
+      if (result.exitCode !== 0) {
+        throw mapYtDlpError(result.stderr, capability, result.exitCode);
+      }
+    } else {
+      throw mappedErr;
+    }
   }
 
   // Locate the generated file safely inside config.tempDir

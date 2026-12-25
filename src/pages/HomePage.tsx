@@ -99,11 +99,13 @@ function getErrorHeading(code?: string): string {
     case "DOWNLOAD_NOT_PERMITTED":
     case "ACCESS_RESTRICTED":
       return "Download not permitted";
+    case "VIDEO_UNAVAILABLE":
+    case "MEDIA_NOT_FOUND":
+    case "MEDIA_DELETED":
+      return "Video unavailable";
     case "NO_DOWNLOADABLE_MEDIA":
     case "NO_AVAILABLE_FORMATS":
     case "NO_FORMATS":
-    case "MEDIA_NOT_FOUND":
-    case "MEDIA_DELETED":
     case "MEDIA_UNAVAILABLE":
       return "No downloadable media";
     case "RATE_LIMITED":
@@ -150,11 +152,13 @@ function getRecoveryHint(code?: string): string | null {
       return "Configure optional provider credentials in Settings -> Provider Configuration if you own or are authorized to access this source.";
     case "REGION_RESTRICTED":
       return "This item is geo-blocked or restricted by the rights holder and cannot be retrieved from this location.";
+    case "VIDEO_UNAVAILABLE":
+    case "MEDIA_NOT_FOUND":
+    case "MEDIA_DELETED":
+      return "This video is unavailable, deleted, or blocked by the source platform. Verify the URL opens in a logged-out browser.";
     case "NO_DOWNLOADABLE_MEDIA":
     case "NO_AVAILABLE_FORMATS":
     case "NO_FORMATS":
-    case "MEDIA_NOT_FOUND":
-    case "MEDIA_DELETED":
     case "MEDIA_UNAVAILABLE":
       return "Verify the post still exists and contains an audio or video stream (text-only or image-only posts have no streams).";
     case "RATE_LIMITED":

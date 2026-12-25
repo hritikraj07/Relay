@@ -14,7 +14,7 @@ import { validateAndNormalizeExternalUrl } from "../security/ssrf.js";
 import { parseDurationSeconds } from "../utils/duration.js";
 import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
-import { logger } from "../utils/logger.js";
+import { logger, redactUrl } from "../utils/logger.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
 import type { PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
 
@@ -52,6 +52,14 @@ export interface YtDlpInfoJson {
   duration_string?: string | null;
   thumbnail?: string | null;
   webpage_url?: string;
+  url?: string;
+  ext?: string;
+  vcodec?: string;
+  acodec?: string;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  protocol?: string;
   filesize?: number | null;
   filesize_approx?: number | null;
   tbr?: number | null;
@@ -198,14 +206,41 @@ function normalizeVideoContainer(ext: string | undefined): VideoFormatOption["co
   return "unknown";
 }
 
-function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError {
+function sanitizeYtDlpStderr(stderr: string): string {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const errorLines = lines.filter((l) => /^ERROR:/i.test(l));
+  const selected = (errorLines.length > 0 ? errorLines : lines.slice(-2)).join(" | ");
+  const redacted = redactUrl(selected)
+    .replace(/(?:cookies?|authorization|token|secret)=[^\s;]+/gi, "[REDACTED]")
+    .replace(/https?:\/\/\S+/gi, "[URL]");
+  return redacted.slice(0, 240);
+}
+
+function mapYtDlpError(
+  stderr: string,
+  capability: ProviderCapability,
+  exitCode?: number
+): AppError {
   const lower = stderr.toLowerCase();
+  const detail = sanitizeYtDlpStderr(stderr);
+  const diagnosticDetail = detail
+    ? `yt-dlp exit ${exitCode ?? "unknown"}: ${detail}`
+    : `yt-dlp exited with code ${exitCode ?? "unknown"} without error output.`;
+  const diagOpts = {
+    stage: "ytdlp_inspect_error",
+    diagnosticDetail,
+  };
+
   if (lower.includes("drm")) {
     return new AppError(
       "DOWNLOAD_NOT_PERMITTED",
       "This media is protected by DRM and cannot be downloaded.",
       403,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
@@ -219,7 +254,8 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "REGION_RESTRICTED",
       "This media is restricted in this region or blocked by the rights holder on the source platform.",
       403,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
@@ -232,7 +268,8 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "PRIVATE_CONTENT",
       "This media is marked private or restricted by its creator and cannot be accessed.",
       403,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
@@ -245,7 +282,8 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "RATE_LIMITED",
       "The source platform temporarily rate-limited requests. Please wait a few minutes and try again.",
       429,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
@@ -257,21 +295,25 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "RATE_LIMITED",
       "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.",
       429,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
     lower.includes("sign in") ||
     lower.includes("login") ||
+    lower.includes("logged-in") ||
     lower.includes("cookies") ||
     lower.includes("age-restricted") ||
-    lower.includes("confirm your age")
+    lower.includes("confirm your age") ||
+    lower.includes("account authentication is required")
   ) {
     return new AppError(
       "AUTH_REQUIRED",
       "The media requires authentication or age verification on the source platform.",
       401,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (lower.includes("http error 403") || lower.includes("403: forbidden")) {
@@ -279,39 +321,47 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "ACCESS_RESTRICTED",
       "The source platform denied access to this media stream (HTTP 403).",
       403,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (lower.includes("unsupported url")) {
     return new AppError(
-      "UNSUPPORTED_URL_FORMAT",
+      "INVALID_URL",
       "This URL format is not supported by the media extractor.",
       400,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
-    lower.includes("requested format is not available") ||
-    lower.includes("no video formats")
+    lower.includes("only images are available") ||
+    lower.includes("contains no video") ||
+    lower.includes("no media found")
   ) {
     return new AppError(
-      "NO_AVAILABLE_FORMATS",
-      "No downloadable formats are currently available for this media item.",
+      "NO_DOWNLOADABLE_MEDIA",
+      "This post does not contain any downloadable video or audio streams.",
       404,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
+    lower.includes("not available on this app") ||
+    lower.includes("requested format is not available") ||
+    lower.includes("no video formats") ||
     lower.includes("unable to extract") ||
     lower.includes("player response") ||
     lower.includes("nsig") ||
     lower.includes("js challenge")
   ) {
     return new AppError(
-      "PROVIDER_UNAVAILABLE",
-      "Could not extract playable streams from this source right now. Please try again shortly.",
-      503,
-      capability
+      "EXTRACTION_FAILED",
+      "Media extraction failed while retrieving stream formats from the source.",
+      502,
+      capability,
+      diagOpts
     );
   }
   if (
@@ -325,19 +375,20 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "PROVIDER_UNAVAILABLE",
       "The source platform returned a temporary server error. Please try again shortly.",
       503,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (lower.includes("timed out") || lower.includes("timeout")) {
     return new AppError(
-      "NETWORK_TIMEOUT",
-      "The connection timed out while contacting the media source.",
+      "EXTRACTION_TIMEOUT",
+      "Media extraction timed out while contacting the source.",
       504,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
-    lower.includes("unable to download webpage") ||
     lower.includes("getaddrinfo") ||
     lower.includes("enotfound") ||
     lower.includes("econnreset") ||
@@ -348,56 +399,103 @@ function mapYtDlpError(stderr: string, capability: ProviderCapability): AppError
       "NETWORK_ERROR",
       "A network error occurred while reaching the media source. Check your connection and try again.",
       502,
-      capability
+      capability,
+      diagOpts
     );
   }
   if (
     lower.includes("video unavailable") ||
-    lower.includes("not available") ||
+    lower.includes("video is not available") ||
+    lower.includes("track is not available") ||
+    lower.includes("content isn't available") ||
+    lower.includes("content is not available") ||
     lower.includes("has been removed") ||
     lower.includes("does not exist") ||
+    lower.includes("no longer available") ||
     lower.includes("http error 404")
   ) {
     return new AppError(
-      "MEDIA_UNAVAILABLE",
+      "NO_DOWNLOADABLE_MEDIA",
       "This media has been removed or contains no downloadable streams.",
       404,
-      capability
+      capability,
+      diagOpts
+    );
+  }
+  if (lower.includes("unable to download webpage")) {
+    return new AppError(
+      "EXTRACTION_FAILED",
+      "Could not fetch media page metadata from the source.",
+      502,
+      capability,
+      diagOpts
     );
   }
   return new AppError(
-    "PROCESSING_FAILED",
+    "EXTRACTION_FAILED",
     "Could not retrieve media formats from this source. Please verify the link and try again.",
     502,
-    capability
+    capability,
+    diagOpts
   );
 }
 
-export async function inspectWithYtDlp(
-  url: string,
+function hasPlayableYtDlpFormats(info: YtDlpInfoJson): boolean {
+  if (info.url && info.ext && info.ext !== "mhtml") {
+    return true;
+  }
+  const formats = info.formats || [];
+  return formats.some((f) => {
+    if (!f.format_id || f.ext === "mhtml" || f.protocol === "mhtml") return false;
+    const note = (f.format_note || "").toLowerCase();
+    if (note.includes("storyboard")) return false;
+    const hasVideo = Boolean(
+      (f.vcodec && f.vcodec !== "none") ||
+        (f.video_ext && f.video_ext !== "none") ||
+        (typeof f.height === "number" && f.height >= 100)
+    );
+    const hasAudio = Boolean(
+      (f.acodec && f.acodec !== "none") ||
+        (f.audio_ext && f.audio_ext !== "none")
+    );
+    return hasVideo || hasAudio;
+  });
+}
+
+async function runYtDlpInspectOnce(
+  args: string[],
   capability: ProviderCapability,
+  timeoutMs: number,
   signal?: AbortSignal
 ): Promise<YtDlpInfoJson> {
-  const args = [
-    "--dump-single-json",
-    "--no-playlist",
-    "--no-warnings",
-    "--skip-download",
-    "--js-runtimes",
-    "node",
-    "--remote-components",
-    "ejs:github",
-    "--socket-timeout",
-    "15",
-    "--",
-    url,
-  ];
-
   const startedAt = Date.now();
-  const result = await runSafeBinary("yt-dlp", args, {
-    timeoutMs: config.metadataTimeoutMs,
-    signal,
-  });
+  let result;
+  try {
+    result = await runSafeBinary("yt-dlp", args, {
+      timeoutMs,
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof AppError && err.code === "TIMEOUT") {
+      logger.warn("yt-dlp inspection timed out", {
+        stage: "ytdlp_inspect_timeout",
+        provider: capability.id,
+        durationMs: Date.now() - startedAt,
+        timeoutMs,
+      });
+      throw new AppError(
+        "EXTRACTION_TIMEOUT",
+        "Media extraction timed out while inspecting this URL.",
+        504,
+        capability,
+        {
+          stage: "ytdlp_inspect_timeout",
+          diagnosticDetail: `yt-dlp timed out after ${timeoutMs} ms`,
+        }
+      );
+    }
+    throw err;
+  }
 
   if (result.exitCode !== 0 || !result.stdout.trim()) {
     logger.warn("yt-dlp inspection failed", {
@@ -405,24 +503,136 @@ export async function inspectWithYtDlp(
       provider: capability.id,
       durationMs: Date.now() - startedAt,
       exitCode: result.exitCode,
-      stderr: result.stderr.trim().slice(0, 800),
+      stderr: sanitizeYtDlpStderr(result.stderr),
     });
-    throw mapYtDlpError(result.stderr, capability);
+    throw mapYtDlpError(result.stderr, capability, result.exitCode);
+  }
+
+  let parsed: YtDlpInfoJson;
+  try {
+    parsed = JSON.parse(result.stdout) as YtDlpInfoJson;
+  } catch {
+    logger.warn("yt-dlp returned malformed JSON", {
+      stage: "ytdlp_json_parse",
+      provider: capability.id,
+      durationMs: Date.now() - startedAt,
+      exitCode: result.exitCode,
+    });
+    throw new AppError(
+      "EXTRACTION_FAILED",
+      "Received invalid metadata from the source.",
+      502,
+      capability,
+      {
+        stage: "ytdlp_json_parse",
+        diagnosticDetail: "yt-dlp returned malformed JSON output.",
+      }
+    );
   }
 
   logger.info("yt-dlp inspection succeeded", {
     stage: "ytdlp_inspect_complete",
     provider: capability.id,
     durationMs: Date.now() - startedAt,
+    exitCode: result.exitCode,
+    rawFormatCount: parsed.formats?.length ?? (parsed.url ? 1 : 0),
   });
 
-  let parsed: YtDlpInfoJson;
+  return parsed;
+}
+
+export async function inspectWithYtDlp(
+  url: string,
+  capability: ProviderCapability,
+  signal?: AbortSignal
+): Promise<YtDlpInfoJson> {
+  const totalBudgetMs = config.metadataTimeoutMs;
+  const startedAt = Date.now();
+  const baseArgs = [
+    "--dump-single-json",
+    "--no-playlist",
+    "--no-warnings",
+    "--skip-download",
+    "--js-runtimes",
+    "node",
+    "--socket-timeout",
+    "10",
+  ];
+
+  const primaryArgs = [
+    ...baseArgs,
+    "--remote-components",
+    "ejs:github",
+    "--",
+    url,
+  ];
+
+  const primaryTimeoutMs =
+    capability.id === "youtube"
+      ? Math.max(10_000, Math.min(24_000, Math.floor(totalBudgetMs * 0.6)))
+      : totalBudgetMs;
+
+  let parsed: YtDlpInfoJson | null = null;
+  let primaryError: unknown = null;
+
   try {
-    parsed = JSON.parse(result.stdout) as YtDlpInfoJson;
-  } catch {
+    parsed = await runYtDlpInspectOnce(primaryArgs, capability, primaryTimeoutMs, signal);
+  } catch (err) {
+    primaryError = err;
+  }
+
+  const shouldRetryYoutubeFallback =
+    capability.id === "youtube" &&
+    !signal?.aborted &&
+    (parsed
+      ? !hasPlayableYtDlpFormats(parsed)
+      : primaryError instanceof AppError &&
+        (primaryError.code === "EXTRACTION_FAILED" ||
+          primaryError.code === "PROCESSING_FAILED" ||
+          primaryError.code === "ACCESS_RESTRICTED" ||
+          primaryError.code === "RATE_LIMITED"));
+
+  if (shouldRetryYoutubeFallback) {
+    const remainingMs = totalBudgetMs - (Date.now() - startedAt);
+    const fallbackTimeoutMs = Math.max(12_000, remainingMs);
+    logger.info("Retrying YouTube inspection with fallback player clients", {
+      stage: "ytdlp_youtube_fallback",
+      provider: capability.id,
+      reason: primaryError instanceof AppError ? primaryError.code : "no_playable_formats",
+    });
+
+    const fallbackArgs = [
+      ...baseArgs,
+      "--extractor-args",
+      "youtube:player_client=tv_simply,android_vr,default",
+      "--",
+      url,
+    ];
+    try {
+      const fallbackParsed = await runYtDlpInspectOnce(
+        fallbackArgs,
+        capability,
+        fallbackTimeoutMs,
+        signal
+      );
+      if (!parsed || hasPlayableYtDlpFormats(fallbackParsed)) {
+        parsed = fallbackParsed;
+        primaryError = null;
+      }
+    } catch (fallbackErr) {
+      if (!parsed) {
+        throw primaryError ?? fallbackErr;
+      }
+    }
+  }
+
+  if (primaryError && !parsed) {
+    throw primaryError;
+  }
+  if (!parsed) {
     throw new AppError(
-      "PROCESSING_FAILED",
-      "Received invalid metadata from the source.",
+      "EXTRACTION_FAILED",
+      "Could not retrieve media metadata from the source.",
       502,
       capability
     );
@@ -486,18 +696,53 @@ export function buildYtDlpMetadata(params: {
   for (const rf of info.requested_formats || []) {
     if (rf.format_id) requestedById.set(rf.format_id, rf);
   }
-  const rawFormats = (info.formats || []).filter(
+  const rawList: YtDlpRawFormat[] =
+    info.formats && info.formats.length > 0
+      ? info.formats
+      : info.url
+        ? [
+            {
+              format_id: "default",
+              url: info.url,
+              ext: info.ext,
+              vcodec: info.vcodec,
+              acodec: info.acodec,
+              width: info.width ?? null,
+              height: info.height ?? null,
+              fps: info.fps ?? null,
+              protocol: info.protocol,
+              filesize: info.filesize ?? null,
+              filesize_approx: info.filesize_approx ?? null,
+              tbr: info.tbr ?? null,
+            },
+          ]
+        : [];
+
+  const rawFormats = rawList.filter(
     (f) => f.format_id && f.ext !== "mhtml" && f.protocol !== "mhtml"
   );
 
-  const audioStreams = rawFormats.filter(
-    (f) =>
-      (!f.vcodec || f.vcodec === "none") &&
-      f.acodec &&
-      f.acodec !== "none" &&
-      !f.format_id?.endsWith("-drc") &&
-      (f.ext === "m4a" || f.ext === "webm" || f.ext === "mp3" || f.ext === "opus" || f.ext === "ogg" || f.ext === "aac")
-  );
+  const audioOnlyExts = new Set(["m4a", "webm", "mp3", "opus", "ogg", "aac", "wav", "flac"]);
+  const pureAudioExts = new Set(["m4a", "mp3", "opus", "ogg", "aac", "wav", "flac"]);
+
+  const audioStreams = rawFormats.filter((f) => {
+    if (f.format_id?.endsWith("-drc")) return false;
+    const hasVideo = Boolean(
+      (f.vcodec && f.vcodec !== "none") ||
+        (f.video_ext && f.video_ext !== "none") ||
+        (typeof f.height === "number" && f.height > 0)
+    );
+    if (hasVideo) return false;
+    if (f.acodec === "none") return false;
+    const ext = (f.ext || "").toLowerCase();
+    const hasExplicitAudio = Boolean(
+      (f.acodec && f.acodec !== "none") ||
+        (f.audio_ext && f.audio_ext !== "none") ||
+        pureAudioExts.has(ext)
+    );
+    if (!hasExplicitAudio) return false;
+    return audioOnlyExts.has(ext) || (ext === "mp4" && f.vcodec === "none");
+  });
 
   const bestAudioM4a = audioStreams
     .filter((a) => a.ext === "m4a" || a.acodec?.includes("mp4a"))
@@ -507,8 +752,9 @@ export function buildYtDlpMetadata(params: {
     .filter((a) => a.ext === "webm" || a.acodec?.includes("opus") || a.acodec?.includes("vorbis"))
     .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
 
-  const bestAudioAny = audioStreams
-    .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
+  const bestAudioAny = [...audioStreams].sort(
+    (a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0)
+  )[0];
 
   const videoFormats: VideoFormatOption[] = [];
   if (allowVideo) {
@@ -517,10 +763,12 @@ export function buildYtDlpMetadata(params: {
       const note = (f.format_note || "").toLowerCase();
       if (note.includes("storyboard")) return false;
       if (typeof f.height === "number" && f.height > 0 && f.height < 100) return false;
+      if (f.vcodec === "none") return false;
       const hasVideoCodec = Boolean(f.vcodec && f.vcodec !== "none");
       const hasVideoExt = Boolean(f.video_ext && f.video_ext !== "none");
+      const hasVideoDims = typeof f.height === "number" && f.height >= 100;
       const container = normalizeVideoContainer(f.ext);
-      return (hasVideoCodec || hasVideoExt) && container !== "unknown";
+      return (hasVideoCodec || hasVideoExt || hasVideoDims) && container !== "unknown";
     });
 
     // Sort descending by height, then HTTPS over m3u8, then MP4/H264 preference, then progressive vs adaptive, then fps
@@ -608,8 +856,13 @@ export function buildYtDlpMetadata(params: {
     }
   }
 
+  const hasAnyAudioSource =
+    Boolean(bestAudioAny) ||
+    videoFormats.some((v) => v.hasAudio) ||
+    rawFormats.some((f) => Boolean(f.acodec && f.acodec !== "none"));
+
   const audioFormats: AudioFormatOption[] = [];
-  if (allowAudio) {
+  if (allowAudio && hasAnyAudioSource) {
     const sourceAudio = bestAudioAny;
     const sourceBitrate = sourceAudio
       ? Math.round(sourceAudio.abr || resolveFormatBitrateKbps(sourceAudio) || 0) || null
@@ -874,7 +1127,7 @@ export async function downloadWithYtDlp(
   });
 
   if (result.exitCode !== 0) {
-    throw mapYtDlpError(result.stderr, capability);
+    throw mapYtDlpError(result.stderr, capability, result.exitCode);
   }
 
   // Locate the generated file safely inside config.tempDir

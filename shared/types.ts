@@ -239,11 +239,13 @@ export type ApiErrorCode =
   | "AUTH_REQUIRED"
   | "NO_FORMATS"
   | "NO_AVAILABLE_FORMATS"
+  | "NO_DOWNLOADABLE_MEDIA"
   | "FORMAT_UNAVAILABLE"
   | "FILE_TOO_LARGE"
   | "DURATION_EXCEEDED"
   | "TIMEOUT"
   | "NETWORK_TIMEOUT"
+  | "EXTRACTION_TIMEOUT"
   | "NETWORK_ERROR"
   | "CANCELLED"
   | "RATE_LIMITED"
@@ -253,10 +255,14 @@ export type ApiErrorCode =
   | "PROVIDER_UNAVAILABLE"
   | "BINARY_UNAVAILABLE"
   | "EXTRACTOR_UNAVAILABLE"
+  | "EXTRACTION_FAILED"
   | "WORKER_NOT_CONFIGURED"
   | "WORKER_UNREACHABLE"
+  | "WORKER_UNAVAILABLE"
+  | "WORKER_AUTH_ERROR"
   | "WORKER_TIMEOUT"
   | "MALFORMED_WORKER_RESPONSE"
+  | "INVALID_WORKER_RESPONSE"
   | "PROCESSING_FAILED"
   | "BAD_REQUEST"
   | "INSTAGRAM_AUTH_REQUIRED"
@@ -362,6 +368,8 @@ export interface ApiErrorResponse {
   ok: false;
   code: string;
   message: string;
+  stage?: string;
+  diagnosticDetail?: string;
   provider?: ProviderCapability;
   officialRoute?: {
     label: string;

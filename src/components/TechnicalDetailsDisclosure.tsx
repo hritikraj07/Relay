@@ -4,6 +4,8 @@ import { Badge } from "@/components/ui/badge";
 
 interface TechnicalDetailsDisclosureProps {
   errorCode?: string | null;
+  stage?: string | null;
+  diagnosticDetail?: string | null;
   stages?: InspectionPipelineStage[];
   authRequiredFor?: string | null;
   attemptedMethods?: RetrievalMethodAttempt[];
@@ -51,6 +53,8 @@ export function filterValidMethodAttempts(
 
 export function TechnicalDetailsDisclosure({
   errorCode,
+  stage,
+  diagnosticDetail,
   stages,
   authRequiredFor,
   attemptedMethods,
@@ -60,6 +64,8 @@ export function TechnicalDetailsDisclosure({
   const validStages = Array.isArray(stages) ? stages : [];
   const hasContent =
     Boolean(errorCode) ||
+    Boolean(stage?.trim()) ||
+    Boolean(diagnosticDetail?.trim()) ||
     validStages.length > 0 ||
     Boolean(authRequiredFor?.trim()) ||
     validMethods.length > 0;
@@ -91,6 +97,18 @@ export function TechnicalDetailsDisclosure({
           {errorCode ? (
             <p className="font-mono-data text-[var(--muted-foreground)]">
               Status code: <span className="text-[var(--foreground)]">{errorCode}</span>
+              {stage ? (
+                <>
+                  {" "}
+                  · Stage: <span className="text-[var(--foreground)]">{stage}</span>
+                </>
+              ) : null}
+            </p>
+          ) : null}
+
+          {diagnosticDetail?.trim() ? (
+            <p className="break-words font-mono-data text-[var(--muted-foreground)]">
+              Diagnostic: <span className="text-[var(--foreground)]">{diagnosticDetail}</span>
             </p>
           ) : null}
 

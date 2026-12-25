@@ -96,10 +96,11 @@ export function createApp() {
       ) {
         res.status(401).json({
           ok: false,
-          code: "UNAUTHORIZED",
+          code: "WORKER_AUTH_ERROR",
           message: "Missing or invalid worker authentication token.",
+          stage: "worker_auth",
           error: {
-            code: "UNAUTHORIZED",
+            code: "WORKER_AUTH_ERROR",
             message: "Missing or invalid worker authentication token.",
           },
         });

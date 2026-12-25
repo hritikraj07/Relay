@@ -60,12 +60,11 @@ function isLikelyDirectMediaUrl(url: URL): boolean {
 function getErrorHeading(code?: string): string {
   switch (code) {
     case "INVALID_URL":
-      return "Invalid URL";
     case "UNKNOWN_PLATFORM":
     case "UNSUPPORTED_PLATFORM":
-      return "Unsupported platform";
     case "UNSUPPORTED_URL_FORMAT":
-      return "Unsupported link format";
+    case "SSRF_BLOCKED":
+      return "Invalid or unsupported URL";
     case "REDIRECT_FAILED":
     case "REDIRECT_LOOP":
     case "UNSAFE_REDIRECT":
@@ -75,11 +74,32 @@ function getErrorHeading(code?: string): string {
     case "AUTHENTICATION_REQUIRED":
     case "AUTH_REQUIRED":
       return "Authentication required";
+    case "WORKER_AUTH_ERROR":
+    case "UNAUTHORIZED":
+      return "Worker authentication failed";
+    case "WORKER_UNAVAILABLE":
+    case "WORKER_NOT_CONFIGURED":
+    case "WORKER_UNREACHABLE":
+    case "EXTRACTOR_UNAVAILABLE":
+    case "BINARY_UNAVAILABLE":
+      return "Worker unavailable";
+    case "INVALID_WORKER_RESPONSE":
+    case "MALFORMED_WORKER_RESPONSE":
+      return "Invalid worker response";
+    case "EXTRACTION_FAILED":
+    case "PROCESSING_FAILED":
+      return "Media extraction failed";
+    case "EXTRACTION_TIMEOUT":
+    case "WORKER_TIMEOUT":
+    case "NETWORK_TIMEOUT":
+    case "TIMEOUT":
+      return "Extraction timed out";
     case "REGION_RESTRICTED":
       return "Region or rights restriction";
     case "DOWNLOAD_NOT_PERMITTED":
     case "ACCESS_RESTRICTED":
       return "Download not permitted";
+    case "NO_DOWNLOADABLE_MEDIA":
     case "NO_AVAILABLE_FORMATS":
     case "NO_FORMATS":
     case "MEDIA_NOT_FOUND":
@@ -89,8 +109,6 @@ function getErrorHeading(code?: string): string {
     case "RATE_LIMITED":
     case "PROVIDER_UNAVAILABLE":
       return "Temporary provider issue";
-    case "NETWORK_TIMEOUT":
-    case "TIMEOUT":
     case "NETWORK_ERROR":
       return "Network failure";
     default:
@@ -100,9 +118,31 @@ function getErrorHeading(code?: string): string {
 
 function getRecoveryHint(code?: string): string | null {
   switch (code) {
+    case "INVALID_URL":
     case "UNKNOWN_PLATFORM":
     case "UNSUPPORTED_PLATFORM":
+    case "UNSUPPORTED_URL_FORMAT":
       return "Check View supported capabilities below, or paste a direct .mp4, .webm, or audio file link.";
+    case "WORKER_AUTH_ERROR":
+    case "UNAUTHORIZED":
+      return "Verify WORKER_AUTH_TOKEN matches between Vercel and the Render worker.";
+    case "WORKER_UNAVAILABLE":
+    case "WORKER_NOT_CONFIGURED":
+    case "WORKER_UNREACHABLE":
+    case "EXTRACTOR_UNAVAILABLE":
+    case "BINARY_UNAVAILABLE":
+      return "The media extraction worker is offline, waking up, or misconfigured. Wait a moment and retry.";
+    case "INVALID_WORKER_RESPONSE":
+    case "MALFORMED_WORKER_RESPONSE":
+      return "The worker returned an unexpected or truncated response. Check the Render worker logs and retry.";
+    case "EXTRACTION_FAILED":
+    case "PROCESSING_FAILED":
+      return "The extractor could not parse playable streams from this source right now. Open Developer details for diagnostics.";
+    case "EXTRACTION_TIMEOUT":
+    case "WORKER_TIMEOUT":
+    case "NETWORK_TIMEOUT":
+    case "TIMEOUT":
+      return "The source or worker took too long to respond. Retry in a moment.";
     case "PRIVATE_CONTENT":
       return "Private or members-only media cannot be accessed without account authorization on the host.";
     case "AUTHENTICATION_REQUIRED":
@@ -110,6 +150,7 @@ function getRecoveryHint(code?: string): string | null {
       return "Configure optional provider credentials in Settings -> Provider Configuration if you own or are authorized to access this source.";
     case "REGION_RESTRICTED":
       return "This item is geo-blocked or restricted by the rights holder and cannot be retrieved from this location.";
+    case "NO_DOWNLOADABLE_MEDIA":
     case "NO_AVAILABLE_FORMATS":
     case "NO_FORMATS":
     case "MEDIA_NOT_FOUND":
@@ -119,8 +160,6 @@ function getRecoveryHint(code?: string): string | null {
     case "RATE_LIMITED":
     case "PROVIDER_UNAVAILABLE":
       return "Wait a few moments and retry inspecting the URL.";
-    case "NETWORK_TIMEOUT":
-    case "TIMEOUT":
     case "NETWORK_ERROR":
     case "REDIRECT_FAILED":
       return "Check your internet connection or try pasting the final canonical URL directly.";
@@ -154,6 +193,8 @@ export function HomePage() {
   const [errorInfo, setErrorInfo] = useState<{
     code?: string;
     message: string;
+    stage?: string;
+    diagnosticDetail?: string;
     officialRoute?: { label: string; url: string };
     instagramState?: InstagramUiState;
     resolution?: ResolvedMediaReference;
@@ -272,6 +313,8 @@ export function HomePage() {
         setErrorInfo({
           code: err.code,
           message: err.message,
+          stage: err.stage,
+          diagnosticDetail: err.diagnosticDetail,
           officialRoute: err.officialRoute,
           instagramState: err.instagramState,
           resolution: err.resolution,
@@ -429,12 +472,14 @@ export function HomePage() {
                     <ExternalLink className="size-3.5" aria-hidden="true" />
                   </a>
                 ) : null}
-                {errorInfo.capabilityStatus ? (
+                {errorInfo.capabilityStatus || errorInfo.diagnosticDetail || errorInfo.code ? (
                   <TechnicalDetailsDisclosure
                     errorCode={errorInfo.code}
-                    stages={errorInfo.capabilityStatus.stages}
-                    authRequiredFor={errorInfo.capabilityStatus.authRequiredFor}
-                    attemptedMethods={errorInfo.capabilityStatus.attemptedMethods}
+                    stage={errorInfo.stage}
+                    diagnosticDetail={errorInfo.diagnosticDetail}
+                    stages={errorInfo.capabilityStatus?.stages}
+                    authRequiredFor={errorInfo.capabilityStatus?.authRequiredFor}
+                    attemptedMethods={errorInfo.capabilityStatus?.attemptedMethods}
                   />
                 ) : null}
               </div>

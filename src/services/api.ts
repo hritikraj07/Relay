@@ -19,6 +19,8 @@ import type {
 export class ApiClientError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly stage?: string;
+  readonly diagnosticDetail?: string;
   readonly provider?: ProviderCapability;
   readonly officialRoute?: { label: string; url: string };
   readonly instagramState?: InstagramUiState;
@@ -31,6 +33,8 @@ export class ApiClientError extends Error {
     this.name = "ApiClientError";
     this.code = payload.code;
     this.status = status;
+    this.stage = payload.stage;
+    this.diagnosticDetail = payload.diagnosticDetail;
     this.provider = payload.provider;
     this.officialRoute = payload.officialRoute;
     this.instagramState = payload.instagramState;
@@ -54,11 +58,29 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
     const errPayload: ApiErrorResponse =
       data && "code" in data && "message" in data
         ? (data as ApiErrorResponse)
-        : {
-            ok: false,
-            code: "REQUEST_FAILED",
-            message: "The server could not complete that request.",
-          };
+        : res.status === 502 || res.status === 503
+          ? {
+              ok: false,
+              code: "WORKER_UNAVAILABLE",
+              message: "The media worker service is temporarily unavailable.",
+            }
+          : res.status === 504
+            ? {
+                ok: false,
+                code: "EXTRACTION_TIMEOUT",
+                message: "The request timed out while waiting for the media worker.",
+              }
+            : res.status === 401
+              ? {
+                  ok: false,
+                  code: "WORKER_AUTH_ERROR",
+                  message: "Worker authentication failed.",
+                }
+              : {
+                  ok: false,
+                  code: "INVALID_WORKER_RESPONSE",
+                  message: "Received an invalid or non-JSON response from the server.",
+                };
     throw new ApiClientError(errPayload, res.status);
   }
 
@@ -111,7 +133,7 @@ export async function inspectUrl(
     throw new ApiClientError(
       {
         ok: false,
-        code: "MALFORMED_WORKER_RESPONSE",
+        code: "INVALID_WORKER_RESPONSE",
         message: "Received an incomplete or malformed inspection response from the server.",
       },
       502

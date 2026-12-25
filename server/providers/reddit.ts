@@ -249,7 +249,7 @@ export const redditProvider: MediaProvider = {
 
       if (media.videoFormats.length === 0 && media.audioFormats.length === 0) {
         throw new AppError(
-          "NO_AVAILABLE_FORMATS",
+          "NO_DOWNLOADABLE_MEDIA",
           "No downloadable video or audio was found in this Reddit post.",
           404,
           this.capability,
@@ -290,15 +290,28 @@ export const redditProvider: MediaProvider = {
           ? err.message
           : "Could not retrieve media from this Reddit post.";
 
+      const code = isAuth
+        ? "ACCESS_RESTRICTED"
+        : isAppError(err)
+          ? err.code
+          : "EXTRACTION_FAILED";
+      const statusCode = isAuth ? 403 : isAppError(err) ? err.statusCode : 502;
+
       attemptedMethods.push({
         method: "yt_dlp_web",
         label: "Public web stream extraction",
-        status: isAuth ? "access_restricted" : "not_found",
+        status: isAuth
+          ? "access_restricted"
+          : code === "NO_DOWNLOADABLE_MEDIA" || code === "MEDIA_UNAVAILABLE"
+            ? "not_found"
+            : "failed",
         detail: message,
       });
 
-      throw new AppError(isAuth ? "ACCESS_RESTRICTED" : isAppError(err) ? err.code : "PROCESSING_FAILED", message, isAuth ? 403 : 404, this.capability, {
+      throw new AppError(code, message, statusCode, this.capability, {
         resolution: ref,
+        stage: isAppError(err) ? err.stage : undefined,
+        diagnosticDetail: isAppError(err) ? err.diagnosticDetail : undefined,
         capabilityStatus: {
           urlRecognized: true,
           urlResolved: true,
@@ -306,7 +319,7 @@ export const redditProvider: MediaProvider = {
           formatsAvailable: false,
           downloadPermitted: false,
           authenticationRequired: isAuth,
-          accessRestricted: true,
+          accessRestricted: isAuth,
           unsupportedByProvider: false,
           contentTypeLabel: "Reddit Video",
           stages: isAuth

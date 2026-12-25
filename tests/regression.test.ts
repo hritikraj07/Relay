@@ -63,7 +63,7 @@ describe("Relay comprehensive regression suite", () => {
 
       const unauthRes = await request(authApp).get("/api/system/health");
       expect(unauthRes.status).toBe(401);
-      expect(unauthRes.body.code).toBe("UNAUTHORIZED");
+      expect(unauthRes.body.code).toBe("WORKER_AUTH_ERROR");
 
       const authRes = await request(authApp)
         .get("/api/providers")
@@ -114,6 +114,24 @@ describe("Relay comprehensive regression suite", () => {
           }, 250);
           return;
         }
+        if (req.url === "/api/html-503") {
+          res.statusCode = 503;
+          res.setHeader("Content-Type", "text/html");
+          res.end("<html><body>Service Unavailable</body></html>");
+          return;
+        }
+        if (req.url === "/api/bad-json") {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json");
+          res.end("{truncated-json");
+          return;
+        }
+        if (req.url === "/api/auth-fail") {
+          res.statusCode = 401;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, code: "UNAUTHORIZED", message: "Invalid token" }));
+          return;
+        }
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/json");
         if (req.method === "POST") {
@@ -122,7 +140,19 @@ describe("Relay comprehensive regression suite", () => {
             body += c.toString();
           });
           req.on("end", () => {
-            res.end(JSON.stringify({ ok: true, proxiedPath: req.url, echoed: body }));
+            if (req.headers["x-bad-inspect"] === "1") {
+              res.end(JSON.stringify({ ok: true, missingFields: true }));
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                ok: true,
+                proxiedPath: req.url,
+                echoed: body,
+                capability: { id: "youtube", name: "YouTube" },
+                resolution: { canonicalUrl: "https://www.youtube.com/watch?v=jNQXAC9IVRw" },
+              })
+            );
           });
           return;
         }
@@ -195,19 +225,38 @@ describe("Relay comprehensive regression suite", () => {
         .get("/api/providers")
         .set("x-test-mode", "missing-vercel");
       expect(missingRes.status).toBe(503);
-      expect(missingRes.body.code).toBe("WORKER_NOT_CONFIGURED");
+      expect(missingRes.body.code).toBe("WORKER_UNAVAILABLE");
 
       const timeoutRes = await request(proxyApp)
         .get("/api/slow")
         .set("x-test-mode", "timeout");
       expect(timeoutRes.status).toBe(504);
-      expect(timeoutRes.body.code).toBe("WORKER_TIMEOUT");
+      expect(timeoutRes.body.code).toBe("EXTRACTION_TIMEOUT");
 
       const unreachableRes = await request(proxyApp)
         .get("/api/providers")
         .set("x-test-mode", "unreachable");
       expect(unreachableRes.status).toBe(502);
-      expect(unreachableRes.body.code).toBe("WORKER_UNREACHABLE");
+      expect(unreachableRes.body.code).toBe("WORKER_UNAVAILABLE");
+
+      const html503Res = await request(proxyApp).get("/api/html-503");
+      expect(html503Res.status).toBe(503);
+      expect(html503Res.body.code).toBe("WORKER_UNAVAILABLE");
+
+      const badJsonRes = await request(proxyApp).get("/api/bad-json");
+      expect(badJsonRes.status).toBe(502);
+      expect(badJsonRes.body.code).toBe("INVALID_WORKER_RESPONSE");
+
+      const authFailRes = await request(proxyApp).get("/api/auth-fail");
+      expect(authFailRes.status).toBe(401);
+      expect(authFailRes.body.code).toBe("WORKER_AUTH_ERROR");
+
+      const badInspectRes = await request(proxyApp)
+        .post("/api/inspect")
+        .set("x-bad-inspect", "1")
+        .send({ url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" });
+      expect(badInspectRes.status).toBe(502);
+      expect(badInspectRes.body.code).toBe("INVALID_WORKER_RESPONSE");
     });
   });
 
@@ -493,5 +542,121 @@ describe("Relay comprehensive regression suite", () => {
     const ytAdapter = toUnifiedAdapter(youtubeProvider);
     expect(ytAdapter.canHandle(new URL("https://www.youtube.com/watch?v=jNQXAC9IVRw"))).toBe(true);
     expect(ytAdapter.getErrorDetails().providerId).toBe("youtube");
+  });
+
+  it("21. classifies yt-dlp extraction errors accurately, retries YouTube fallback, and avoids inventing audio formats for metadata/storyboard-only results", async () => {
+    // a) Metadata-only / storyboard-only result must NOT invent audio formats
+    const storyboardMeta = buildYtDlpMetadata({
+      info: {
+        id: "storyboard-only",
+        title: "Storyboard Only",
+        duration: 60,
+        formats: [
+          {
+            format_id: "sb0",
+            ext: "mhtml",
+            protocol: "mhtml",
+            format_note: "storyboard",
+          },
+        ],
+      },
+      providerId: "youtube",
+      providerName: "YouTube",
+      sourceUrl: "https://www.youtube.com/watch?v=sb000000001",
+      normalizedUrl: "https://www.youtube.com/watch?v=sb000000001",
+      allowVideo: true,
+      allowAudio: true,
+    });
+    expect(storyboardMeta.videoFormats).toHaveLength(0);
+    expect(storyboardMeta.audioFormats).toHaveLength(0);
+
+    // b) "not available on this app" / "No video formats found" must NOT map to NO_DOWNLOADABLE_MEDIA;
+    //    it should trigger YouTube fallback and succeed if fallback returns formats.
+    const spy = vi
+      .spyOn(mediaTools, "runSafeBinary")
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "",
+        stderr: "ERROR: [youtube] jNQXAC9IVRw: The following content is not available on this app.",
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          id: "jNQXAC9IVRw",
+          title: "Fallback Succeeded Video",
+          duration: 19,
+          formats: [
+            {
+              format_id: "18",
+              ext: "mp4",
+              vcodec: "avc1.42001E",
+              acodec: "mp4a.40.2",
+              width: 640,
+              height: 360,
+              filesize: 900_000,
+            },
+          ],
+        }),
+      });
+
+    try {
+      const recoveredRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" });
+      expect(recoveredRes.status).toBe(200);
+      expect(recoveredRes.body.media.title).toBe("Fallback Succeeded Video");
+      expect(recoveredRes.body.media.videoFormats).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // c) When both primary and fallback fail with extraction errors, return EXTRACTION_FAILED (not NO_DOWNLOADABLE_MEDIA)
+    const failSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValue({
+      exitCode: 1,
+      stdout: "",
+      stderr: "ERROR: [youtube] 9bZkp7q19f0: No video formats found!",
+    });
+    try {
+      const extractFailRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=9bZkp7q19f0" });
+      expect(extractFailRes.status).toBe(502);
+      expect(extractFailRes.body.code).toBe("EXTRACTION_FAILED");
+      expect(extractFailRes.body.diagnosticDetail).toContain("No video formats found");
+    } finally {
+      failSpy.mockRestore();
+    }
+
+    // d) Genuine removed media -> NO_DOWNLOADABLE_MEDIA (404)
+    const removedSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: "ERROR: [youtube] kJQP7kiw5Fk: Video unavailable. This video has been removed by the uploader",
+    });
+    try {
+      const removedRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=kJQP7kiw5Fk" });
+      expect(removedRes.status).toBe(404);
+      expect(removedRes.body.code).toBe("NO_DOWNLOADABLE_MEDIA");
+    } finally {
+      removedSpy.mockRestore();
+    }
+
+    // e) yt-dlp timeout -> EXTRACTION_TIMEOUT (504)
+    const { AppError } = await import("../server/utils/errors.js");
+    const timeoutSpy = vi
+      .spyOn(mediaTools, "runSafeBinary")
+      .mockRejectedValue(new AppError("TIMEOUT", "Processing timed out.", 504));
+    try {
+      const timeoutRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=3JZ_D3ELwOQ" });
+      expect(timeoutRes.status).toBe(504);
+      expect(timeoutRes.body.code).toBe("EXTRACTION_TIMEOUT");
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 });

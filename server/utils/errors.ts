@@ -17,6 +17,8 @@ export class AppError extends Error {
   readonly instagramAuth?: InstagramAuthStatus;
   readonly resolution?: ResolvedMediaReference;
   readonly capabilityStatus?: InspectionCapabilityStatus;
+  readonly stage?: string;
+  readonly diagnosticDetail?: string;
 
   constructor(
     code: ErrorCode,
@@ -28,6 +30,8 @@ export class AppError extends Error {
       instagramAuth?: InstagramAuthStatus;
       resolution?: ResolvedMediaReference;
       capabilityStatus?: InspectionCapabilityStatus;
+      stage?: string;
+      diagnosticDetail?: string;
     }
   ) {
     super(message);
@@ -39,6 +43,8 @@ export class AppError extends Error {
     this.instagramAuth = options?.instagramAuth;
     this.resolution = options?.resolution;
     this.capabilityStatus = options?.capabilityStatus;
+    this.stage = options?.stage;
+    this.diagnosticDetail = options?.diagnosticDetail;
   }
 }
 

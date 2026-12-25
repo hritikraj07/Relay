@@ -58,6 +58,8 @@ export function errorHandler(
       ok: false,
       code: err.code,
       message: err.message,
+      ...(err.stage ? { stage: err.stage } : {}),
+      ...(err.diagnosticDetail ? { diagnosticDetail: err.diagnosticDetail } : {}),
       provider: err.provider,
       officialRoute: err.provider?.officialRoute,
       instagramState: err.instagramState,

@@ -117,7 +117,13 @@ export const directMediaProvider: MediaProvider = {
     });
 
     let effectiveRes = headRes;
-    if (headRes.status === 405 || headRes.status === 501) {
+    if (
+      headRes.status === 400 ||
+      headRes.status === 403 ||
+      headRes.status === 405 ||
+      headRes.status === 501
+    ) {
+      await headRes.body?.cancel().catch(() => {});
       const rangeGet = await safeFetch(finalUrl, {
         method: "GET",
         headers: { Range: "bytes=0-1" },
@@ -129,11 +135,39 @@ export const directMediaProvider: MediaProvider = {
     }
 
     if (!effectiveRes.ok) {
+      if (effectiveRes.status === 401 || effectiveRes.status === 403) {
+        throw new AppError(
+          "ACCESS_RESTRICTED",
+          `The direct media host denied access (HTTP ${effectiveRes.status}).`,
+          effectiveRes.status,
+          this.capability,
+          {
+            stage: "direct_media_head",
+            diagnosticDetail: `Direct media URL returned HTTP ${effectiveRes.status}.`,
+          }
+        );
+      }
+      if (effectiveRes.status >= 500) {
+        throw new AppError(
+          "PROVIDER_UNAVAILABLE",
+          `The direct media host returned a temporary server error (HTTP ${effectiveRes.status}).`,
+          503,
+          this.capability,
+          {
+            stage: "direct_media_head",
+            diagnosticDetail: `Direct media URL returned HTTP ${effectiveRes.status}.`,
+          }
+        );
+      }
       throw new AppError(
-        "MEDIA_UNAVAILABLE",
-        "The direct media URL returned an error or is inaccessible.",
-        effectiveRes.status === 403 || effectiveRes.status === 401 ? 403 : 404,
-        this.capability
+        "NO_DOWNLOADABLE_MEDIA",
+        "The direct media URL could not be found or contains no downloadable stream.",
+        404,
+        this.capability,
+        {
+          stage: "direct_media_head",
+          diagnosticDetail: `Direct media URL returned HTTP ${effectiveRes.status}.`,
+        }
       );
     }
 

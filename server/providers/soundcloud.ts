@@ -63,9 +63,13 @@ export const soundcloudProvider: MediaProvider = {
     });
 
     if (media.audioFormats.length === 0) {
-      throw new AppError("NO_AVAILABLE_FORMATS", "No downloadable audio formats are available.", 404, this.capability, {
-        resolution: ref,
-      });
+      throw new AppError(
+        "NO_DOWNLOADABLE_MEDIA",
+        "No downloadable audio formats are available for this track.",
+        404,
+        this.capability,
+        { resolution: ref }
+      );
     }
     return media;
   },

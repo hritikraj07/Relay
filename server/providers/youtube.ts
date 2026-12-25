@@ -131,8 +131,8 @@ export const youtubeProvider: MediaProvider = {
 
     if (media.videoFormats.length === 0 && media.audioFormats.length === 0) {
       throw new AppError(
-        "NO_AVAILABLE_FORMATS",
-        "No downloadable formats are available.",
+        "NO_DOWNLOADABLE_MEDIA",
+        "No downloadable video or audio streams are available for this URL.",
         404,
         this.capability,
         { resolution: ref }

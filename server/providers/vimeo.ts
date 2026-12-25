@@ -288,9 +288,13 @@ export const vimeoProvider: MediaProvider = {
       });
 
       if (media.videoFormats.length === 0 && media.audioFormats.length === 0) {
-        throw new AppError("NO_AVAILABLE_FORMATS", "No downloadable formats are available.", 404, this.capability, {
-          resolution: ref,
-        });
+        throw new AppError(
+          "NO_DOWNLOADABLE_MEDIA",
+          "No downloadable video or audio streams are available for this Vimeo video.",
+          404,
+          this.capability,
+          { resolution: ref }
+        );
       }
 
       attemptedMethods.push({
@@ -321,17 +325,29 @@ export const vimeoProvider: MediaProvider = {
     } catch (err) {
       const errMsg = isAppError(err) ? err.message : "Vimeo stream extraction failed.";
       const isAuth = isAppError(err) && err.code === "AUTH_REQUIRED";
+      const isTransientFailure =
+        isAppError(err) &&
+        (err.code === "EXTRACTION_TIMEOUT" ||
+          err.code === "TIMEOUT" ||
+          err.code === "NETWORK_TIMEOUT" ||
+          err.code === "NETWORK_ERROR" ||
+          err.code === "PROVIDER_UNAVAILABLE");
+
       attemptedMethods.push({
         method: "yt_dlp_web",
         label: "Public web stream extraction",
-        status: isAuth ? "requires_authentication" : "access_restricted",
+        status: isAuth
+          ? "requires_authentication"
+          : isTransientFailure
+            ? "failed"
+            : "access_restricted",
         detail: isAuth
           ? "Vimeo requires an authenticated session or API token to access video streams."
           : errMsg,
       });
 
-      // 3. Official Vimeo oEmbed fallback for legitimate metadata preview
-      const oembed = await fetchVimeoOembed(normalizedUrl, signal);
+      // 3. Official Vimeo oEmbed fallback for legitimate metadata preview (when blocked by auth/access, not network timeout)
+      const oembed = isTransientFailure ? null : await fetchVimeoOembed(normalizedUrl, signal);
       if (oembed) {
         const reason =
           "Vimeo provided a preview for this video, but direct stream downloading requires an authorized Vimeo account or API token.";
@@ -387,6 +403,8 @@ export const vimeoProvider: MediaProvider = {
       if (isAppError(err)) {
         throw new AppError(err.code, err.message, err.statusCode, this.capability, {
           resolution: ref,
+          stage: err.stage,
+          diagnosticDetail: err.diagnosticDetail,
           capabilityStatus: {
             urlRecognized: true,
             urlResolved: true,
@@ -394,7 +412,7 @@ export const vimeoProvider: MediaProvider = {
             formatsAvailable: false,
             downloadPermitted: false,
             authenticationRequired: isAuth,
-            accessRestricted: true,
+            accessRestricted: !isTransientFailure,
             unsupportedByProvider: false,
             contentTypeLabel: "Vimeo Video",
             stages: isAuth

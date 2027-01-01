@@ -668,7 +668,12 @@ export function HomePage() {
                   ) : null}
                 </div>
                 {errorInfo.code === "RATE_LIMITED" || errorInfo.code === "BOT_CHALLENGE" ? (
-                  <div className="flex flex-col gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] px-3 py-2.5 text-xs">
+                  <div className="flex flex-col gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--background)] p-3.5 text-xs">
+                    {errorInfo.code === "BOT_CHALLENGE" && errorInfo.providerId === "youtube" ? (
+                      <p className="font-medium text-[var(--foreground)]">
+                        YouTube is unavailable from the current extraction server.
+                      </p>
+                    ) : null}
                     {cooldownSecondsRemaining > 0 ? (
                       <p className="font-medium text-[var(--foreground)]">
                         Retry cooldown: {cooldownSecondsRemaining}{" "}
@@ -685,14 +690,19 @@ export function HomePage() {
                         Retry cooldown complete. You can retry now.
                       </p>
                     )}
-                    <p className="text-[var(--muted-foreground)]">
-                      Availability is not guaranteed after the countdown if YouTube continues limiting this server IP.
+                    <p className="leading-relaxed text-[var(--muted-foreground)]">
+                      Waiting for the cooldown does not guarantee availability if YouTube continues limiting this server IP.
                     </p>
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <div
+                      role="group"
+                      aria-label="Alternative actions"
+                      className="grid grid-cols-1 gap-2.5 pt-1 sm:flex sm:flex-wrap sm:items-center sm:gap-3"
+                    >
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
+                        className="w-full justify-center sm:w-auto"
                         onClick={() => {
                           const inputEl = document.getElementById("media-url-input") as HTMLInputElement | null;
                           inputEl?.focus();
@@ -705,6 +715,7 @@ export function HomePage() {
                         type="button"
                         size="sm"
                         variant="outline"
+                        className="w-full justify-center sm:w-auto"
                         onClick={() => {
                           setImportSourceMode("owned_media");
                           setImportOpen(true);
@@ -712,13 +723,15 @@ export function HomePage() {
                       >
                         Import owned media
                       </Button>
-                      <button
+                      <Button
                         type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="w-full justify-center sm:w-auto"
                         onClick={() => setProvidersDialogOpen(true)}
-                        className="font-medium text-[var(--foreground)] underline decoration-[var(--border)] underline-offset-4 hover:decoration-[var(--foreground)]"
                       >
                         View supported providers
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ) : getRecoveryHint(errorInfo.code) ? (

@@ -522,14 +522,23 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
 
     expect(container.textContent).toContain("YouTube is temporarily unavailable");
     expect(container.textContent).toContain(
+      "YouTube is unavailable from the current extraction server."
+    );
+    expect(container.textContent).toContain(
       "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
     );
     expect(container.textContent).toContain("Retry cooldown:");
     expect(container.textContent).toContain(
-      "Availability is not guaranteed after the countdown"
+      "Waiting for the cooldown does not guarantee availability"
     );
-    expect(container.textContent).toContain("Try another provider link");
-    expect(container.textContent).toContain("Import owned media");
+    const actionsGroup = container.querySelector('[aria-label="Alternative actions"]');
+    expect(actionsGroup).toBeTruthy();
+    const actionButtons = Array.from(actionsGroup?.querySelectorAll("button") ?? []);
+    expect(actionButtons.map((b) => b.textContent?.trim())).toEqual([
+      "Try another provider link",
+      "Import owned media",
+      "View supported providers",
+    ]);
     expect(container.textContent).toContain("Google Takeout (download your own uploads)");
     expect(input.value).toBe(ytRateUrl);
 

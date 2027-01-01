@@ -13,7 +13,7 @@ import type {
 import { config } from "../config/env.js";
 import { validateAndNormalizeExternalUrl } from "../security/ssrf.js";
 import { parseDurationSeconds } from "../utils/duration.js";
-import { AppError, isAppError } from "../utils/errors.js";
+import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { logger, redactUrl } from "../utils/logger.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
@@ -458,28 +458,6 @@ function mapYtDlpError(
   );
 }
 
-function hasPlayableYtDlpFormats(info: YtDlpInfoJson): boolean {
-  if (info.url && info.ext && info.ext !== "mhtml") {
-    return true;
-  }
-  const formats = info.formats || [];
-  return formats.some((f) => {
-    if (!f.format_id || f.ext === "mhtml" || f.protocol === "mhtml") return false;
-    const note = (f.format_note || "").toLowerCase();
-    if (note.includes("storyboard")) return false;
-    const hasVideo = Boolean(
-      (f.vcodec && f.vcodec !== "none") ||
-        (f.video_ext && f.video_ext !== "none") ||
-        (typeof f.height === "number" && f.height >= 100)
-    );
-    const hasAudio = Boolean(
-      (f.acodec && f.acodec !== "none") ||
-        (f.audio_ext && f.audio_ext !== "none")
-    );
-    return hasVideo || hasAudio;
-  });
-}
-
 async function runYtDlpInspectOnce(
   args: string[],
   capability: ProviderCapability,
@@ -559,25 +537,6 @@ async function runYtDlpInspectOnce(
   return parsed;
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new AppError("CANCELLED", "Request was cancelled.", 499));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new AppError("CANCELLED", "Request was cancelled.", 499));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function getYtDlpCacheDir(): string | null {
   try {
     const dir = path.join(config.dataDir, "yt-dlp-cache");
@@ -594,146 +553,35 @@ export async function inspectWithYtDlp(
   signal?: AbortSignal,
   onStage?: (stage: ProcessingState, detail?: string) => void
 ): Promise<YtDlpInfoJson> {
-  const totalBudgetMs =
+  // Use a single bounded subprocess per inspection (never stack sequential timeout retries).
+  // --force-ipv4 avoids container IPv6 stalls; bounded retry flags prevent internal 10x loops.
+  const inspectTimeoutMs =
     capability.id === "youtube"
-      ? Math.min(Math.max(config.metadataTimeoutMs, 42_000), 46_000)
-      : Math.min(config.metadataTimeoutMs, 40_000);
-  const startedAt = Date.now();
+      ? Math.min(config.metadataTimeoutMs, 20_000)
+      : Math.min(config.metadataTimeoutMs, 30_000);
   const cacheDir = getYtDlpCacheDir();
-  const baseNoJsArgs = [
+  const baseArgs = [
     "--dump-single-json",
     "--no-playlist",
     "--no-warnings",
     "--skip-download",
     "--no-check-formats",
+    "--force-ipv4",
+    "--extractor-retries",
+    "1",
+    "--retries",
+    "2",
     "--socket-timeout",
     "10",
     ...(cacheDir ? ["--cache-dir", cacheDir] : []),
   ];
-  const baseArgs = [...baseNoJsArgs, "--js-runtimes", "node"];
 
-  // For YouTube, prefer tv_samsung + android_vr with persistent player-JS cache
-  // (avoids slower visionos HLS probing while keeping HD adaptive + progressive formats).
-  const primaryArgs =
+  const args =
     capability.id === "youtube"
-      ? [...baseArgs, "--extractor-args", "youtube:player_client=tv_samsung,android_vr", "--", url]
+      ? [...baseArgs, "--extractor-args", "youtube:player_client=android_vr", "--", url]
       : [...baseArgs, "--", url];
 
-  const primaryTimeoutMs =
-    capability.id === "youtube"
-      ? Math.max(15_000, Math.min(22_000, Math.floor(totalBudgetMs * 0.52)))
-      : totalBudgetMs;
-
-  let parsed: YtDlpInfoJson | null = null;
-  let primaryError: unknown = null;
-
-  try {
-    parsed = await runYtDlpInspectOnce(primaryArgs, capability, primaryTimeoutMs, signal);
-  } catch (err) {
-    primaryError = err;
-  }
-
-  const normalizedPrimaryDiagnostic = (
-    primaryError instanceof AppError ? primaryError.diagnosticDetail || "" : ""
-  )
-    .toLowerCase()
-    .replace(/[\u2018\u2019]/g, "'");
-
-  // Never retry immediately on RATE_LIMITED / bot challenges — fail fast cleanly so cooldown applies.
-  // Allow fast android_vr fallback on EXTRACTION_TIMEOUT so slow server CPUs still return playable streams.
-  const isPrimaryTimeout =
-    primaryError instanceof AppError && primaryError.code === "EXTRACTION_TIMEOUT";
-
-  const shouldRetryYoutubeFallback =
-    capability.id === "youtube" &&
-    !signal?.aborted &&
-    (parsed
-      ? !hasPlayableYtDlpFormats(parsed)
-      : primaryError instanceof AppError &&
-        primaryError.code !== "RATE_LIMITED" &&
-        primaryError.code !== "BOT_CHALLENGE" &&
-        (isPrimaryTimeout ||
-          primaryError.code === "EXTRACTION_FAILED" ||
-          primaryError.code === "PROCESSING_FAILED" ||
-          primaryError.code === "ACCESS_RESTRICTED" ||
-          (primaryError.code === "VIDEO_UNAVAILABLE" &&
-            normalizedPrimaryDiagnostic.includes("content isn't available"))));
-
-  if (shouldRetryYoutubeFallback) {
-    const remainingMs = totalBudgetMs - (Date.now() - startedAt);
-    const fallbackTimeoutMs = Math.max(12_000, remainingMs);
-    onStage?.(
-      "retrying_fallback",
-      isPrimaryTimeout
-        ? "Retrying with faster extraction client"
-        : "Retrying with alternate player client"
-    );
-    logger.info("Retrying YouTube inspection with fallback player clients", {
-      stage: "ytdlp_youtube_fallback",
-      provider: capability.id,
-      reason: primaryError instanceof AppError ? primaryError.code : "no_playable_formats",
-    });
-
-    // Jittered pause before fallback retry to avoid bursting YouTube
-    await sleepWithAbort(350 + Math.round(Math.random() * 300), signal);
-
-    const fallbackArgs = isPrimaryTimeout
-      ? [
-          ...baseNoJsArgs,
-          "--extractor-args",
-          "youtube:player_client=android_vr",
-          "--",
-          url,
-        ]
-      : [
-          ...baseArgs,
-          "--remote-components",
-          "ejs:github",
-          "--extractor-args",
-          "youtube:player_client=android_vr,default",
-          "--",
-          url,
-        ];
-    try {
-      const fallbackParsed = await runYtDlpInspectOnce(
-        fallbackArgs,
-        capability,
-        fallbackTimeoutMs,
-        signal
-      );
-      if (!parsed || hasPlayableYtDlpFormats(fallbackParsed)) {
-        parsed = fallbackParsed;
-        primaryError = null;
-      }
-    } catch (fallbackErr) {
-      if (!parsed) {
-        if (
-          isAppError(fallbackErr) &&
-          (fallbackErr.code === "RATE_LIMITED" ||
-            fallbackErr.code === "BOT_CHALLENGE" ||
-            fallbackErr.code === "VIDEO_UNAVAILABLE" ||
-            fallbackErr.code === "PRIVATE_CONTENT" ||
-            fallbackErr.code === "AUTH_REQUIRED" ||
-            fallbackErr.code === "UNSUPPORTED_MEDIA")
-        ) {
-          throw fallbackErr;
-        }
-        throw primaryError ?? fallbackErr;
-      }
-    }
-  }
-
-  if (primaryError && !parsed) {
-    throw primaryError;
-  }
-  if (!parsed) {
-    throw new AppError(
-      "EXTRACTION_FAILED",
-      "Could not retrieve media metadata from the source.",
-      502,
-      capability
-    );
-  }
+  const parsed = await runYtDlpInspectOnce(args, capability, inspectTimeoutMs, signal);
 
   onStage?.("loading_formats", "Discovering available formats");
 

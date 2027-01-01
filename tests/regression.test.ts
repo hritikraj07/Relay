@@ -545,7 +545,7 @@ describe("Relay comprehensive regression suite", () => {
     expect(ytAdapter.getErrorDetails().providerId).toBe("youtube");
   });
 
-  it("21. classifies yt-dlp extraction errors accurately, retries YouTube fallback, and avoids inventing audio formats for metadata/storyboard-only results", async () => {
+  it("21. classifies yt-dlp extraction errors accurately in a single subprocess without stacking retries or inventing formats", async () => {
     // a) Metadata-only / storyboard-only result must NOT invent audio formats
     const storyboardMeta = buildYtDlpMetadata({
       info: {
@@ -571,48 +571,51 @@ describe("Relay comprehensive regression suite", () => {
     expect(storyboardMeta.videoFormats).toHaveLength(0);
     expect(storyboardMeta.audioFormats).toHaveLength(0);
 
-    // b) "not available on this app" / "No video formats found" must NOT map to NO_DOWNLOADABLE_MEDIA;
-    //    it should trigger YouTube fallback and succeed if fallback returns formats.
-    const spy = vi
-      .spyOn(mediaTools, "runSafeBinary")
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: "",
-        stderr: "ERROR: [youtube] jNQXAC9IVRw: The following content is not available on this app.",
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          id: "jNQXAC9IVRw",
-          title: "Fallback Succeeded Video",
-          duration: 19,
-          formats: [
-            {
-              format_id: "18",
-              ext: "mp4",
-              vcodec: "avc1.42001E",
-              acodec: "mp4a.40.2",
-              width: 640,
-              height: 360,
-              filesize: 900_000,
-            },
-          ],
-        }),
-      });
-
+    // b) Successful inspection uses a single android_vr + --force-ipv4 subprocess and reports phase timings
+    clearInspectionCache();
+    const okSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        id: "jNQXAC9IVRw",
+        title: "Me at the zoo",
+        duration: 19,
+        formats: [
+          {
+            format_id: "18",
+            ext: "mp4",
+            vcodec: "avc1.42001E",
+            acodec: "mp4a.40.2",
+            width: 640,
+            height: 360,
+            filesize: 900_000,
+          },
+        ],
+      }),
+    });
     try {
-      const recoveredRes = await request(app)
+      const okRes = await request(app)
         .post("/api/inspect")
         .send({ url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" });
-      expect(recoveredRes.status).toBe(200);
-      expect(recoveredRes.body.media.title).toBe("Fallback Succeeded Video");
-      expect(recoveredRes.body.media.videoFormats).toHaveLength(1);
+      expect(okRes.status).toBe(200);
+      expect(okRes.body.media.title).toBe("Me at the zoo");
+      expect(okRes.body.media.videoFormats).toHaveLength(1);
+      expect(okSpy).toHaveBeenCalledTimes(1);
+      const args = okSpy.mock.calls[0][1];
+      expect(args).toContain("--force-ipv4");
+      expect(args).toContain("youtube:player_client=android_vr");
+      expect(args).not.toContain("--js-runtimes");
+      expect(typeof okRes.body.timings?.resolveUrlMs).toBe("number");
+      expect(typeof okRes.body.timings?.cacheCheckMs).toBe("number");
+      expect(typeof okRes.body.timings?.queueWaitMs).toBe("number");
+      expect(typeof okRes.body.timings?.extractionMs).toBe("number");
+      expect(typeof okRes.body.timings?.workerDurationMs).toBe("number");
+      expect(typeof okRes.body.timings?.subprocessCount).toBe("number");
     } finally {
-      spy.mockRestore();
+      okSpy.mockRestore();
     }
 
-    // c) When both primary and fallback fail with extraction errors, return EXTRACTION_FAILED (not NO_DOWNLOADABLE_MEDIA)
+    // c) Extraction error fails cleanly in 1 subprocess with EXTRACTION_FAILED (not NO_DOWNLOADABLE_MEDIA)
     clearInspectionCache();
     const failSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValue({
       exitCode: 1,
@@ -626,6 +629,7 @@ describe("Relay comprehensive regression suite", () => {
       expect(extractFailRes.status).toBe(502);
       expect(extractFailRes.body.code).toBe("EXTRACTION_FAILED");
       expect(extractFailRes.body.diagnosticDetail).toContain("No video formats found");
+      expect(failSpy).toHaveBeenCalledTimes(1);
     } finally {
       failSpy.mockRestore();
     }
@@ -643,50 +647,12 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=kJQP7kiw5Fk" });
       expect(removedRes.status).toBe(404);
       expect(removedRes.body.code).toBe("VIDEO_UNAVAILABLE");
+      expect(removedSpy).toHaveBeenCalledTimes(1);
     } finally {
       removedSpy.mockRestore();
     }
 
-    // e) Curly apostrophe "This content isn’t available" retries YouTube fallback;
-    //    succeeds when fallback client resolves formats, and returns VIDEO_UNAVAILABLE if all fail
-    clearInspectionCache();
-    const contentUnavailableRecoverSpy = vi
-      .spyOn(mediaTools, "runSafeBinary")
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: "",
-        stderr: "ERROR: [youtube] gxUsnW6vCzQ: Video unavailable. This content isn\u2019t available.",
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          id: "gxUsnW6vCzQ",
-          title: "Recovered Public Video",
-          duration: 59,
-          formats: [
-            {
-              format_id: "18",
-              ext: "mp4",
-              vcodec: "avc1.42001E",
-              acodec: "mp4a.40.2",
-              width: 640,
-              height: 360,
-              filesize: 1_500_000,
-            },
-          ],
-        }),
-      });
-    try {
-      const recoveredContentRes = await request(app)
-        .post("/api/inspect")
-        .send({ url: "https://www.youtube.com/watch?v=gxUsnW6vCzQ" });
-      expect(recoveredContentRes.status).toBe(200);
-      expect(recoveredContentRes.body.media.title).toBe("Recovered Public Video");
-    } finally {
-      contentUnavailableRecoverSpy.mockRestore();
-    }
-
+    // e) Curly apostrophe "This content isn’t available" -> VIDEO_UNAVAILABLE (404) in a single call
     clearInspectionCache();
     const contentUnavailableFailSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValue({
       exitCode: 1,
@@ -699,6 +665,7 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=M7lc1UVf-VE" });
       expect(unavailRes.status).toBe(404);
       expect(unavailRes.body.code).toBe("VIDEO_UNAVAILABLE");
+      expect(contentUnavailableFailSpy).toHaveBeenCalledTimes(1);
     } finally {
       contentUnavailableFailSpy.mockRestore();
     }
@@ -715,6 +682,7 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=AAAAAAAAAAA" });
       expect(unavailRes2.status).toBe(404);
       expect(unavailRes2.body.code).toBe("VIDEO_UNAVAILABLE");
+      expect(thisVideoUnavailSpy).toHaveBeenCalledTimes(1);
     } finally {
       thisVideoUnavailSpy.mockRestore();
     }
@@ -732,53 +700,14 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=L_jWHffIx5E" });
       expect(imgRes.status).toBe(404);
       expect(imgRes.body.code).toBe("NO_DOWNLOADABLE_MEDIA");
+      expect(imageOnlySpy).toHaveBeenCalledTimes(1);
     } finally {
       imageOnlySpy.mockRestore();
     }
 
-    // g) yt-dlp timeout -> recovers via fast android_vr,tv_simply fallback if fallback succeeds,
-    //    and returns EXTRACTION_TIMEOUT (504) only if both primary and fallback time out
+    // g) yt-dlp timeout returns EXTRACTION_TIMEOUT (504) immediately without launching a second subprocess
     clearInspectionCache();
     const { AppError } = await import("../server/utils/errors.js");
-    const timeoutRecoverSpy = vi
-      .spyOn(mediaTools, "runSafeBinary")
-      .mockRejectedValueOnce(new AppError("TIMEOUT", "Processing timed out.", 504))
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          id: "3JZ_D3ELwOQ",
-          title: "Recovered From Primary Timeout",
-          duration: 60,
-          formats: [
-            {
-              format_id: "18",
-              ext: "mp4",
-              vcodec: "avc1.42001E",
-              acodec: "mp4a.40.2",
-              width: 640,
-              height: 360,
-              filesize: 1_200_000,
-            },
-          ],
-        }),
-      });
-    try {
-      const recoveredTimeoutRes = await request(app)
-        .post("/api/inspect")
-        .send({ url: "https://www.youtube.com/watch?v=3JZ_D3ELwOQ" });
-      expect(recoveredTimeoutRes.status).toBe(200);
-      expect(recoveredTimeoutRes.body.media.title).toBe("Recovered From Primary Timeout");
-      expect(timeoutRecoverSpy).toHaveBeenCalledTimes(2);
-      const fallbackArgs = timeoutRecoverSpy.mock.calls[1][1];
-      expect(fallbackArgs).toContain("youtube:player_client=android_vr");
-      expect(fallbackArgs).not.toContain("--remote-components");
-      expect(fallbackArgs).not.toContain("--js-runtimes");
-    } finally {
-      timeoutRecoverSpy.mockRestore();
-    }
-
-    clearInspectionCache();
     const timeoutSpy = vi
       .spyOn(mediaTools, "runSafeBinary")
       .mockRejectedValue(new AppError("TIMEOUT", "Processing timed out.", 504));
@@ -788,6 +717,7 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=3JZ_D3ELwOQ" });
       expect(timeoutRes.status).toBe(504);
       expect(timeoutRes.body.code).toBe("EXTRACTION_TIMEOUT");
+      expect(timeoutSpy).toHaveBeenCalledTimes(1);
     } finally {
       timeoutSpy.mockRestore();
     }
@@ -1021,15 +951,13 @@ describe("Relay comprehensive regression suite", () => {
     }
   });
 
-  it("24. never masks fallback BOT_CHALLENGE behind timeout, enables Vimeo public embed fallback, preserves Facebook HD/SD, and rejects invalid downloaded files", async () => {
+  it("24. surfaces BOT_CHALLENGE cleanly, enables Vimeo public embed fallback, preserves Facebook HD/SD, and rejects HTML and non-media magic bytes", async () => {
     clearInspectionCache();
-    const { AppError } = await import("../server/utils/errors.js");
     const { validateDownloadedMediaFile } = await import("../server/utils/streamDownload.js");
 
-    // 1. Primary timeout followed by BOT_CHALLENGE on fallback must surface BOT_CHALLENGE (429), not 504 timeout
+    // 1. BOT_CHALLENGE surfaces 429 BOT_CHALLENGE cleanly in a single subprocess call
     const botSpy = vi
       .spyOn(mediaTools, "runSafeBinary")
-      .mockRejectedValueOnce(new AppError("TIMEOUT", "Processing timed out.", 504))
       .mockResolvedValueOnce({
         exitCode: 1,
         stdout: "",
@@ -1041,6 +969,7 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=zzzzzzzzzz1" });
       expect(res.status).toBe(429);
       expect(res.body.code).toBe("BOT_CHALLENGE");
+      expect(botSpy).toHaveBeenCalledTimes(1);
     } finally {
       botSpy.mockRestore();
       clearInspectionCache();
@@ -1109,7 +1038,7 @@ describe("Relay comprehensive regression suite", () => {
     expect(fbMeta.videoFormats.map((v) => v.label)).toEqual(["HD Quality", "SD Quality"]);
     expect(fbMeta.audioFormats.length).toBeGreaterThan(0);
 
-    // 4. Downloaded file integrity guard rejects HTML error payloads saved to disk
+    // 4. Downloaded file integrity guard rejects HTML error payloads AND disguised non-media magic bytes
     await fsp.mkdir(config.tempDir, { recursive: true });
     const badHtmlPath = path.join(config.tempDir, "fake-video-page.mp4");
     await fsp.writeFile(badHtmlPath, "<!DOCTYPE html><html><body>403 Forbidden</body></html>", "utf8");
@@ -1117,5 +1046,31 @@ describe("Relay comprehensive regression suite", () => {
       code: "MEDIA_UNAVAILABLE",
     });
     expect(fs.existsSync(badHtmlPath)).toBe(false);
+
+    const badPngPath = path.join(config.tempDir, "disguised-image.mp4");
+    await fsp.writeFile(
+      badPngPath,
+      Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      ])
+    );
+    await expect(validateDownloadedMediaFile(badPngPath)).rejects.toMatchObject({
+      code: "MEDIA_UNAVAILABLE",
+    });
+    expect(fs.existsSync(badPngPath)).toBe(false);
+
+    const validMp4Path = path.join(config.tempDir, "valid-header.mp4");
+    await fsp.writeFile(
+      validMp4Path,
+      Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+        0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
+        0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
+      ])
+    );
+    await expect(validateDownloadedMediaFile(validMp4Path)).resolves.toBe(24);
+    await fsp.rm(validMp4Path, { force: true });
   });
 });

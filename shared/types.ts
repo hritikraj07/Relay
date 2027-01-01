@@ -215,6 +215,10 @@ export interface DownloadJob {
 export interface InspectionTimings {
   workerDurationMs?: number;
   extractionMs?: number;
+  resolveUrlMs?: number;
+  cacheCheckMs?: number;
+  queueWaitMs?: number;
+  subprocessCount?: number;
   cached?: boolean;
 }
 

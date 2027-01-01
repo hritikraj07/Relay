@@ -24,6 +24,7 @@ import { importExportedMediaFile } from "../services/exportImport.js";
 import { instagramAuth } from "../services/instagramAuth.js";
 import { jobStore } from "../services/jobStore.js";
 import { AppError, isAppError } from "../utils/errors.js";
+import { logger } from "../utils/logger.js";
 import { ZodError } from "zod";
 import type { ApiErrorResponse, InspectionStreamEvent } from "../../shared/types.js";
 
@@ -119,6 +120,18 @@ apiRouter.post("/inspect", inspectRateLimiter, async (req, res, next) => {
       ? buildNormalizedInspection(result.media, result.resolution.canonicalUrl)
       : undefined;
     const workerDurationMs = Date.now() - startedAt;
+    logger.info("Media inspection completed", {
+      requestId: req.header("x-request-id") || undefined,
+      stage: "worker_inspect_complete",
+      provider: result.capability.id,
+      cached: result.cached,
+      workerDurationMs,
+      resolveUrlMs: result.resolveUrlMs,
+      cacheCheckMs: result.cacheCheckMs,
+      queueWaitMs: result.queueWaitMs,
+      extractionMs: result.extractionMs,
+      subprocessCount: result.subprocessCount,
+    });
     res.setHeader("x-worker-duration-ms", String(workerDurationMs));
     res.json({
       ok: true,
@@ -133,6 +146,10 @@ apiRouter.post("/inspect", inspectRateLimiter, async (req, res, next) => {
       timings: {
         workerDurationMs,
         extractionMs: result.extractionMs,
+        resolveUrlMs: result.resolveUrlMs,
+        cacheCheckMs: result.cacheCheckMs,
+        queueWaitMs: result.queueWaitMs,
+        subprocessCount: result.subprocessCount,
         cached: result.cached,
       },
     });
@@ -211,6 +228,18 @@ apiRouter.post("/inspect/stream", inspectRateLimiter, async (req, res) => {
       ? buildNormalizedInspection(result.media, result.resolution.canonicalUrl)
       : undefined;
     const workerDurationMs = Date.now() - startedAt;
+    logger.info("Media stream inspection completed", {
+      requestId,
+      stage: "worker_inspect_stream_complete",
+      provider: result.capability.id,
+      cached: result.cached,
+      workerDurationMs,
+      resolveUrlMs: result.resolveUrlMs,
+      cacheCheckMs: result.cacheCheckMs,
+      queueWaitMs: result.queueWaitMs,
+      extractionMs: result.extractionMs,
+      subprocessCount: result.subprocessCount,
+    });
 
     emit({
       type: "complete",
@@ -227,6 +256,10 @@ apiRouter.post("/inspect/stream", inspectRateLimiter, async (req, res) => {
         timings: {
           workerDurationMs,
           extractionMs: result.extractionMs,
+          resolveUrlMs: result.resolveUrlMs,
+          cacheCheckMs: result.cacheCheckMs,
+          queueWaitMs: result.queueWaitMs,
+          subprocessCount: result.subprocessCount,
           cached: result.cached,
         },
       },

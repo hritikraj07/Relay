@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -102,6 +103,16 @@ export function isBinaryMissingError(err: unknown): boolean {
   return /ENOENT|not installed|could not be started/i.test(msg);
 }
 
+const subprocessTrackerStorage = new AsyncLocalStorage<{ subprocessCount: number }>();
+
+export async function trackSubprocesses<T>(
+  fn: () => Promise<T>
+): Promise<{ result: T; subprocessCount: number }> {
+  const store = { subprocessCount: 0 };
+  const result = await subprocessTrackerStorage.run(store, fn);
+  return { result, subprocessCount: store.subprocessCount };
+}
+
 function terminateProcessTree(child: ChildProcess): void {
   if (!child.pid || child.killed) return;
   if (process.platform === "win32") {
@@ -110,15 +121,26 @@ function terminateProcessTree(child: ChildProcess): void {
       windowsHide: true,
     });
   } else {
-    try {
-      process.kill(-child.pid, "SIGTERM");
-    } catch {
+    const pid = child.pid;
+    const sendSignal = (sig: NodeJS.Signals) => {
       try {
-        child.kill("SIGTERM");
+        process.kill(-pid, sig);
       } catch {
-        // Ignore if already exited
+        try {
+          child.kill(sig);
+        } catch {
+          // Ignore if already exited
+        }
       }
-    }
+    };
+    sendSignal("SIGTERM");
+    const forceKillTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        sendSignal("SIGKILL");
+      }
+    }, 1500);
+    forceKillTimer.unref?.();
+    child.once("close", () => clearTimeout(forceKillTimer));
   }
 }
 
@@ -127,6 +149,10 @@ export function runSafeBinary(
   args: string[],
   options: RunToolOptions
 ): Promise<RunToolResult> {
+  const tracked = subprocessTrackerStorage.getStore();
+  if (tracked) {
+    tracked.subprocessCount += 1;
+  }
   const { command } = resolveBinaryPath(binary);
 
   return new Promise((resolve, reject) => {

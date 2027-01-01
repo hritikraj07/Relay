@@ -13,6 +13,7 @@ import { instagramAuth } from "../services/instagramAuth.js";
 import { jobStore } from "../services/jobStore.js";
 import { resolveUniversalUrl } from "../url/universalResolver.js";
 import { AppError, isAppError } from "../utils/errors.js";
+import { trackSubprocesses } from "../utils/mediaTools.js";
 import { archiveOrgProvider } from "./archiveOrg.js";
 import { directMediaProvider } from "./directMedia.js";
 import { facebookProvider } from "./facebook.js";
@@ -56,6 +57,10 @@ export interface InspectMediaResult {
   instagramState?: InstagramUiState;
   cached: boolean;
   extractionMs: number;
+  resolveUrlMs: number;
+  cacheCheckMs: number;
+  queueWaitMs: number;
+  subprocessCount: number;
 }
 
 interface CacheEntry {
@@ -77,6 +82,8 @@ interface InFlightEntry {
     capabilityStatus: InspectionCapabilityStatus;
     instagramState?: InstagramUiState;
     extractionMs: number;
+    queueWaitMs: number;
+    subprocessCount: number;
   }>;
   subscribers: number;
   controller: AbortController;
@@ -145,6 +152,7 @@ export async function inspectMediaUrl(
   const inspectStartedAt = Date.now();
 
   let emittedDetecting = false;
+  const resolveStart = Date.now();
   const resolution = await resolveUniversalUrl(rawUrl, {
     signal,
     onStage: (stage) => {
@@ -156,6 +164,7 @@ export async function inspectMediaUrl(
       }
     },
   });
+  const resolveUrlMs = Date.now() - resolveStart;
 
   if (resolution.platform === "unknown") {
     throw new AppError(
@@ -212,9 +221,11 @@ export async function inspectMediaUrl(
   );
 
   const cacheKey = buildCacheKey(providerId, resolution.canonicalUrl);
+  const cacheStart = Date.now();
   if (!opts.bypassCache) {
     const hit = metadataCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
+      const cacheCheckMs = Date.now() - cacheStart;
       onStage?.(
         "preparing_options",
         "Preparing download options",
@@ -232,9 +243,14 @@ export async function inspectMediaUrl(
         instagramState: hit.instagramState,
         cached: true,
         extractionMs: 0,
+        resolveUrlMs,
+        cacheCheckMs,
+        queueWaitMs: 0,
+        subprocessCount: 0,
       };
     }
   }
+  const cacheCheckMs = Date.now() - cacheStart;
 
   let inFlight = inFlightInspections.get(cacheKey);
   if (!inFlight) {
@@ -275,6 +291,7 @@ export async function inspectMediaUrl(
 
     entry.promise = (async () => {
       try {
+        const slotRequestedAt = Date.now();
         return await runWithProviderSlot(providerId, provider.capability, {
           signal: sharedController.signal,
           onQueueWait: (info) => {
@@ -287,85 +304,90 @@ export async function inspectMediaUrl(
           fn: async () => {
             broadcastStage("fetching_metadata", "Inspecting media metadata");
             const extractStart = Date.now();
-            let payload: {
-              media?: MediaMetadata;
-              capability: ProviderCapability;
-              capabilityStatus: InspectionCapabilityStatus;
-              instagramState?: InstagramUiState;
-            };
+            const queueWaitMs = extractStart - slotRequestedAt;
+            const { result: payload, subprocessCount } = await trackSubprocesses(async () => {
+              let extracted: {
+                media?: MediaMetadata;
+                capability: ProviderCapability;
+                capabilityStatus: InspectionCapabilityStatus;
+                instagramState?: InstagramUiState;
+              };
 
-            try {
-              if (provider.inspect) {
-                const inspected = await provider.inspect(
-                  resolution,
-                  sharedController.signal,
-                  (stage, detail) => {
-                    broadcastStage(
-                      stage,
-                      detail ||
-                        (stage === "loading_formats"
-                          ? "Discovering available formats"
-                          : stage === "retrying_fallback"
-                            ? "Waiting for provider response..."
-                            : "Inspecting media metadata")
-                    );
-                  }
-                );
-                payload = {
-                  media: inspected.media,
-                  capability: provider.capability,
-                  capabilityStatus: inspected.capabilityStatus,
-                  instagramState: inspected.instagramState,
-                };
-              } else {
-                const media = await provider.getMetadata(
-                  resolution,
-                  sharedController.signal,
-                  (stage, detail) => {
-                    broadcastStage(
-                      stage,
-                      detail ||
-                        (stage === "loading_formats"
-                          ? "Discovering available formats"
-                          : stage === "retrying_fallback"
-                            ? "Waiting for provider response..."
-                            : "Inspecting media metadata")
-                    );
-                  }
-                );
-                payload = {
-                  media,
-                  capability: provider.capability,
-                  capabilityStatus: buildSuccessStatus(media),
-                };
-              }
-            } catch (err) {
-              if (
-                isAppError(err) &&
-                (err.code === "RATE_LIMITED" || err.code === "BOT_CHALLENGE")
-              ) {
-                const recorded = recordProviderRateLimit(providerId, {
-                  code: err.code,
-                  retryAfterSeconds: err.retryAfterSeconds,
-                  diagnosticDetail: err.diagnosticDetail,
-                });
-                throw new AppError(
-                  err.code,
-                  err.message,
-                  429,
-                  provider.capability,
-                  {
-                    stage: err.stage || "ytdlp_inspect_error",
+              try {
+                if (provider.inspect) {
+                  const inspected = await provider.inspect(
+                    resolution,
+                    sharedController.signal,
+                    (stage, detail) => {
+                      broadcastStage(
+                        stage,
+                        detail ||
+                          (stage === "loading_formats"
+                            ? "Discovering available formats"
+                            : stage === "retrying_fallback"
+                              ? "Waiting for provider response..."
+                              : "Inspecting media metadata")
+                      );
+                    }
+                  );
+                  extracted = {
+                    media: inspected.media,
+                    capability: provider.capability,
+                    capabilityStatus: inspected.capabilityStatus,
+                    instagramState: inspected.instagramState,
+                  };
+                } else {
+                  const media = await provider.getMetadata(
+                    resolution,
+                    sharedController.signal,
+                    (stage, detail) => {
+                      broadcastStage(
+                        stage,
+                        detail ||
+                          (stage === "loading_formats"
+                            ? "Discovering available formats"
+                            : stage === "retrying_fallback"
+                              ? "Waiting for provider response..."
+                              : "Inspecting media metadata")
+                      );
+                    }
+                  );
+                  extracted = {
+                    media,
+                    capability: provider.capability,
+                    capabilityStatus: buildSuccessStatus(media),
+                  };
+                }
+              } catch (err) {
+                if (
+                  isAppError(err) &&
+                  (err.code === "RATE_LIMITED" || err.code === "BOT_CHALLENGE")
+                ) {
+                  const recorded = recordProviderRateLimit(providerId, {
+                    code: err.code,
+                    retryAfterSeconds: err.retryAfterSeconds,
                     diagnosticDetail: err.diagnosticDetail,
-                    retryAfterSeconds: recorded.retryAfterSeconds,
-                    retryAt: recorded.retryAt,
-                    resolution: err.resolution ?? resolution,
-                    capabilityStatus: err.capabilityStatus,
-                  }
-                );
+                  });
+                  throw new AppError(
+                    err.code,
+                    err.message,
+                    429,
+                    provider.capability,
+                    {
+                      stage: err.stage || "ytdlp_inspect_error",
+                      diagnosticDetail: err.diagnosticDetail,
+                      retryAfterSeconds: recorded.retryAfterSeconds,
+                      retryAt: recorded.retryAt,
+                      resolution: err.resolution ?? resolution,
+                      capabilityStatus: err.capabilityStatus,
+                    }
+                  );
+                }
+                throw err;
               }
-              throw err;
-            }
+
+              return extracted;
+            });
 
             const extractionMs = Date.now() - extractStart;
 
@@ -393,7 +415,7 @@ export async function inspectMediaUrl(
               });
             }
 
-            return { ...payload, extractionMs };
+            return { ...payload, extractionMs, queueWaitMs, subprocessCount };
           },
         });
       } finally {
@@ -484,6 +506,10 @@ export async function inspectMediaUrl(
       instagramState: result.instagramState,
       cached: false,
       extractionMs: result.extractionMs,
+      resolveUrlMs,
+      cacheCheckMs,
+      queueWaitMs: result.queueWaitMs,
+      subprocessCount: result.subprocessCount,
     };
   } finally {
     settled = true;

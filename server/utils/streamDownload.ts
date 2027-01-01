@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileTypeFromFile } from "file-type";
 import type { ProviderCapability } from "../../shared/types.js";
 import { config } from "../config/env.js";
 import { safeFetch } from "../security/ssrf.js";
@@ -63,6 +64,34 @@ export async function validateDownloadedMediaFile(
     }
   } finally {
     await fd.close();
+  }
+
+  try {
+    const detected = await fileTypeFromFile(filePath);
+    if (detected) {
+      const mime = detected.mime.toLowerCase();
+      const allowedNonAvContainers = new Set([
+        "application/ogg",
+        "application/mp4",
+        "application/x-matroska",
+        "application/octet-stream",
+      ]);
+      const isMedia =
+        mime.startsWith("video/") ||
+        mime.startsWith("audio/") ||
+        allowedNonAvContainers.has(mime);
+      if (!isMedia) {
+        await fsp.rm(filePath, { force: true }).catch(() => {});
+        throw new AppError(
+          "MEDIA_UNAVAILABLE",
+          `The upstream host returned a non-media file (${detected.mime}) instead of playable media.`,
+          502,
+          capability
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof AppError) throw err;
   }
 
   return stat.size;

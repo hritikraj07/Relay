@@ -502,7 +502,7 @@ async function runYtDlpInspectOnce(
       });
       throw new AppError(
         "EXTRACTION_TIMEOUT",
-        "Media extraction timed out while inspecting this URL.",
+        "The source or extraction server took too long to respond. Please try again later.",
         504,
         capability,
         {
@@ -595,22 +595,21 @@ export async function inspectWithYtDlp(
 ): Promise<YtDlpInfoJson> {
   const totalBudgetMs =
     capability.id === "youtube"
-      ? Math.min(Math.max(config.metadataTimeoutMs, 46_000), 48_000)
+      ? Math.min(Math.max(config.metadataTimeoutMs, 42_000), 46_000)
       : Math.min(config.metadataTimeoutMs, 40_000);
   const startedAt = Date.now();
   const cacheDir = getYtDlpCacheDir();
-  const baseArgs = [
+  const baseNoJsArgs = [
     "--dump-single-json",
     "--no-playlist",
     "--no-warnings",
     "--skip-download",
     "--no-check-formats",
-    "--js-runtimes",
-    "node",
     "--socket-timeout",
     "10",
     ...(cacheDir ? ["--cache-dir", cacheDir] : []),
   ];
+  const baseArgs = [...baseNoJsArgs, "--js-runtimes", "node"];
 
   // For YouTube, prefer tv_samsung + android_vr with persistent player-JS cache
   // (avoids slower visionos HLS probing while keeping HD adaptive + progressive formats).
@@ -621,7 +620,7 @@ export async function inspectWithYtDlp(
 
   const primaryTimeoutMs =
     capability.id === "youtube"
-      ? Math.max(18_000, Math.min(28_000, Math.floor(totalBudgetMs * 0.6)))
+      ? Math.max(15_000, Math.min(22_000, Math.floor(totalBudgetMs * 0.52)))
       : totalBudgetMs;
 
   let parsed: YtDlpInfoJson | null = null;
@@ -678,9 +677,9 @@ export async function inspectWithYtDlp(
 
     const fallbackArgs = isPrimaryTimeout
       ? [
-          ...baseArgs,
+          ...baseNoJsArgs,
           "--extractor-args",
-          "youtube:player_client=android_vr,tv_simply",
+          "youtube:player_client=android_vr",
           "--",
           url,
         ]

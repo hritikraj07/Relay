@@ -91,7 +91,7 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
             ? {
                 ok: false,
                 code: "EXTRACTION_TIMEOUT",
-                message: "The request timed out while waiting for the media worker.",
+                message: "The source or extraction server took too long to respond. Please try again later.",
               }
             : res.status === 401
               ? {
@@ -228,7 +228,7 @@ export async function inspectUrlStream(
             ? {
                 ok: false,
                 code: "EXTRACTION_TIMEOUT",
-                message: "The request timed out while waiting for the media worker.",
+                message: "The source or extraction server took too long to respond. Please try again later.",
               }
             : res.status === 401
               ? {

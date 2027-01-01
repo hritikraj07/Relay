@@ -7,30 +7,6 @@ import type {
 const HISTORY_STORAGE_KEY = "relay_inspection_history_v1";
 const MAX_CLIENT_SAMPLES = 20;
 
-const STAGE_MIN_PERCENT: Partial<Record<ProcessingState, number>> = {
-  validating_url: 8,
-  connecting_worker: 14,
-  detecting_platform: 22,
-  checking_cache: 30,
-  resolving_shared_link: 38,
-  fetching_metadata: 48,
-  loading_formats: 82,
-  preparing_options: 92,
-  completed: 100,
-};
-
-const STAGE_FALLBACK_WEIGHT: Partial<Record<ProcessingState, number>> = {
-  validating_url: 8,
-  connecting_worker: 15,
-  detecting_platform: 25,
-  checking_cache: 35,
-  resolving_shared_link: 45,
-  fetching_metadata: 58,
-  loading_formats: 84,
-  preparing_options: 94,
-  completed: 100,
-};
-
 function computeMedian(values: number[]): number | null {
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
@@ -102,7 +78,6 @@ export function resolveEffectiveEta(params: {
     }
 
     if (serverEta.source === "history" && serverEta.estimatedTotalMs !== null) {
-      // Blend server and client rolling medians if both exist
       const blended =
         clientHist !== null && !(serverEta.queuedAhead && serverEta.queuedAhead > 0)
           ? Math.round((serverEta.estimatedTotalMs + clientHist.medianMs) / 2)
@@ -146,20 +121,11 @@ export function resolveEffectiveEta(params: {
 
 export function formatRemainingDuration(ms: number): string {
   const totalSeconds = Math.max(1, Math.ceil(ms / 1000));
-  if (totalSeconds < 60) {
-    return totalSeconds === 1 ? "1 second" : `${totalSeconds} seconds`;
-  }
-  const mins = Math.floor(totalSeconds / 60);
-  const secs = totalSeconds % 60;
-  if (secs === 0) {
-    return mins === 1 ? "1 minute" : `${mins} minutes`;
-  }
-  return `${mins} minute${mins === 1 ? "" : "s"} ${secs} seconds`;
+  return totalSeconds === 1 ? "1 second" : `${totalSeconds} seconds`;
 }
 
 export function computeInspectionProgressView(params: {
   phase: ProcessingState;
-  stageLabel?: string | null;
   elapsedMs: number;
   estimatedTotalMs: number | null;
   source: InspectionEtaEstimate["source"];
@@ -167,85 +133,32 @@ export function computeInspectionProgressView(params: {
   etaText: string;
   progressPercent: number | null;
 } {
-  const { phase, stageLabel, elapsedMs, estimatedTotalMs, source } = params;
+  const { phase, elapsedMs, estimatedTotalMs, source } = params;
 
   if (phase === "completed") {
     return {
-      etaText: "Inspection complete",
+      etaText: "Done",
       progressPercent: 100,
     };
   }
 
-  if (phase === "queued") {
-    if (estimatedTotalMs !== null && elapsedMs < estimatedTotalMs * 0.95) {
-      const rem = estimatedTotalMs - elapsedMs;
-      return {
-        etaText: `Estimated time remaining: ~${formatRemainingDuration(rem)}`,
-        progressPercent: null,
-      };
-    }
-    if (stageLabel?.toLowerCase().includes("youtube availability")) {
-      return {
-        etaText: "Waiting for YouTube availability...",
-        progressPercent: null,
-      };
-    }
+  // Indeterminate loading bar whenever no reliable byte-level percentage exists;
+  // do not fabricate fake percentage growth between stages.
+  if (
+    source === "unknown" ||
+    estimatedTotalMs === null ||
+    estimatedTotalMs <= 0 ||
+    elapsedMs >= estimatedTotalMs
+  ) {
     return {
-      etaText: "Estimating remaining time...",
+      etaText: "Estimating time remaining...",
       progressPercent: null,
     };
   }
 
-  if (phase === "retrying_fallback") {
-    return {
-      etaText: "Waiting for provider response...",
-      progressPercent: null,
-    };
-  }
-
-  if (source === "cache") {
-    return {
-      etaText: "Almost done...",
-      progressPercent: STAGE_MIN_PERCENT[phase] ?? 90,
-    };
-  }
-
-  if (source === "unknown" || estimatedTotalMs === null || estimatedTotalMs <= 0) {
-    return {
-      etaText: "Estimating remaining time...",
-      progressPercent: null,
-    };
-  }
-
-  // If the request exceeds the estimated time, never stall at 0s or jump to 100%.
-  if (elapsedMs >= estimatedTotalMs * 0.96) {
-    if (phase === "loading_formats" || phase === "preparing_options") {
-      return {
-        etaText: "Almost done...",
-        progressPercent: STAGE_MIN_PERCENT[phase] ?? 90,
-      };
-    }
-    return {
-      etaText: "Waiting for provider response...",
-      progressPercent: null,
-    };
-  }
-
-  const remainingMs = Math.max(0, estimatedTotalMs - elapsedMs);
-  const etaText =
-    remainingMs <= 1800
-      ? "Almost done..."
-      : source === "conservative"
-        ? `Estimated time remaining: ~${formatRemainingDuration(remainingMs)} (approx.)`
-        : `Estimated time remaining: ${formatRemainingDuration(remainingMs)}`;
-
-  const floor = STAGE_MIN_PERCENT[phase] ?? 10;
-  const weight = STAGE_FALLBACK_WEIGHT[phase] ?? floor;
-  const ratioPercent = Math.round((elapsedMs / estimatedTotalMs) * 88);
-  const progressPercent = Math.min(94, Math.max(floor, Math.min(weight + 18, ratioPercent)));
-
+  const remainingMs = Math.max(1000, estimatedTotalMs - elapsedMs);
   return {
-    etaText,
-    progressPercent,
+    etaText: `Estimated time remaining: ~${formatRemainingDuration(remainingMs)}`,
+    progressPercent: null,
   };
 }

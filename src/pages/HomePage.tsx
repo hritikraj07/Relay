@@ -14,7 +14,6 @@ import { TechnicalDetailsDisclosure } from "@/components/TechnicalDetailsDisclos
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Skeleton } from "@/components/ui/skeleton";
 import { useApp } from "@/context/AppContext";
 import { FormatSelectorPanel } from "@/features/home/FormatSelectorPanel";
 import { InspectionProgressPanel } from "@/features/home/InspectionProgressPanel";
@@ -151,7 +150,7 @@ function getRecoveryHint(code?: string): string | null {
     case "WORKER_TIMEOUT":
     case "NETWORK_TIMEOUT":
     case "TIMEOUT":
-      return "The source or worker took too long to respond. Retry in a moment.";
+      return null;
     case "PRIVATE_CONTENT":
       return "Private or members-only media cannot be accessed without account authorization on the host.";
     case "AUTHENTICATION_REQUIRED":
@@ -196,7 +195,6 @@ export function HomePage() {
 
   const [urlInput, setUrlInput] = useState("");
   const [phase, setPhase] = useState<ProcessingState>("idle");
-  const [stageLabel, setStageLabel] = useState<string | null>(null);
   const [serverEta, setServerEta] = useState<InspectionEtaEstimate | null>(null);
   const [activeProviderId, setActiveProviderId] = useState<ProviderId | undefined>(undefined);
   const [etaTickNow, setEtaTickNow] = useState<number>(() => Date.now());
@@ -240,7 +238,6 @@ export function HomePage() {
   const inspectStartedAtRef = useRef<number>(0);
   const activeInspectUrlRef = useRef<string>("");
   const lastInspectedUrlRef = useRef<string>("");
-  const completeTimerRef = useRef<number | null>(null);
 
   const isInspecting =
     phase === "validating_url" ||
@@ -255,14 +252,12 @@ export function HomePage() {
     phase === "loading_formats" ||
     phase === "preparing_options";
 
-  const showProgressPanel = isInspecting || phase === "completed";
-
   useEffect(() => {
     if (!isInspecting) return;
     setEtaTickNow(Date.now());
     const timer = window.setInterval(() => {
       setEtaTickNow(Date.now());
-    }, 250);
+    }, 500);
     return () => window.clearInterval(timer);
   }, [isInspecting]);
 
@@ -283,9 +278,6 @@ export function HomePage() {
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
-      if (completeTimerRef.current !== null) {
-        window.clearTimeout(completeTimerRef.current);
-      }
     };
   }, []);
 
@@ -297,12 +289,11 @@ export function HomePage() {
     });
     return computeInspectionProgressView({
       phase,
-      stageLabel,
       elapsedMs,
       estimatedTotalMs: effective.estimatedTotalMs,
       source: effective.source,
     });
-  }, [activeProviderId, etaTickNow, phase, serverEta, stageLabel]);
+  }, [activeProviderId, etaTickNow, phase, serverEta]);
 
   const cooldownSecondsRemaining = useMemo(() => {
     if (!rateLimitCooldown) return 0;
@@ -384,11 +375,6 @@ export function HomePage() {
       return;
     }
 
-    if (completeTimerRef.current !== null) {
-      window.clearTimeout(completeTimerRef.current);
-      completeTimerRef.current = null;
-    }
-
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -408,15 +394,13 @@ export function HomePage() {
     setActiveProviderId(undefined);
     setEtaTickNow(startedAt);
     setPhase("connecting_worker");
-    setStageLabel("Waiting for extraction worker");
 
     try {
       const { response, requestDurationMs } = await inspectUrlStream(trimmed, {
         signal: controller.signal,
-        onStage: (nextStage, nextLabel, nextProviderId, nextEta) => {
+        onStage: (nextStage, _nextLabel, nextProviderId, nextEta) => {
           if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
           setPhase(nextStage);
-          setStageLabel(nextLabel);
           if (nextProviderId) setActiveProviderId(nextProviderId);
           if (nextEta) setServerEta(nextEta);
         },
@@ -442,19 +426,11 @@ export function HomePage() {
       );
       setOfficialRouteInfo(response.capability.officialRoute);
       lastInspectedUrlRef.current = parsed.toString();
-      setPhase("completed");
-      setStageLabel("Inspection complete");
-      completeTimerRef.current = window.setTimeout(() => {
-        if (inspectSeqRef.current === seq) {
-          setPhase("idle");
-          setStageLabel(null);
-        }
-      }, 1500);
+      setPhase("idle");
     } catch (err) {
       if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
       activeInspectUrlRef.current = "";
       setPhase("failed");
-      setStageLabel(null);
       setServerEta(null);
       const requestDurationMs = Date.now() - startedAt;
 
@@ -509,12 +485,7 @@ export function HomePage() {
     abortRef.current?.abort();
     inspectSeqRef.current += 1;
     activeInspectUrlRef.current = "";
-    if (completeTimerRef.current !== null) {
-      window.clearTimeout(completeTimerRef.current);
-      completeTimerRef.current = null;
-    }
     setPhase("idle");
-    setStageLabel(null);
     setServerEta(null);
   };
 
@@ -522,10 +493,6 @@ export function HomePage() {
     abortRef.current?.abort();
     inspectSeqRef.current += 1;
     activeInspectUrlRef.current = "";
-    if (completeTimerRef.current !== null) {
-      window.clearTimeout(completeTimerRef.current);
-      completeTimerRef.current = null;
-    }
     setUrlInput("");
     setMedia(null);
     setResolution(null);
@@ -534,7 +501,6 @@ export function HomePage() {
     setOfficialRouteInfo(undefined);
     setErrorInfo(null);
     setPhase("idle");
-    setStageLabel(null);
     setServerEta(null);
     setActiveProviderId(undefined);
     setActiveJobId(null);
@@ -766,29 +732,12 @@ export function HomePage() {
         )
       ) : null}
 
-      {showProgressPanel ? (
-        <div className="flex flex-col gap-4">
-          <InspectionProgressPanel
-            phase={phase}
-            stageLabel={stageLabel}
-            etaText={progressView.etaText}
-            progressPercent={progressView.progressPercent}
-            onCancel={handleCancelInspect}
-          />
-          {isInspecting ? (
-            <div
-              aria-hidden="true"
-              className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row sm:p-5"
-            >
-              <Skeleton className="aspect-video w-full sm:w-52 shrink-0" />
-              <div className="flex flex-1 flex-col gap-2.5">
-                <Skeleton className="h-5 w-32" />
-                <Skeleton className="h-6 w-3/4" />
-                <Skeleton className="h-4 w-1/2" />
-              </div>
-            </div>
-          ) : null}
-        </div>
+      {isInspecting ? (
+        <InspectionProgressPanel
+          etaText={progressView.etaText}
+          progressPercent={progressView.progressPercent}
+          onCancel={handleCancelInspect}
+        />
       ) : null}
 
       {media && !isInspecting ? (

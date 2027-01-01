@@ -366,7 +366,7 @@ async function proxyToWorker(
           code: "EXTRACTION_TIMEOUT",
           requestId,
           stage: "vercel_proxy_upstream_timeout",
-          message: "The media worker timed out while processing this request.",
+          message: "The source or extraction server took too long to respond. Please try again later.",
           diagnosticDetail: `Worker returned non-JSON HTTP ${upstream.status}.`,
         });
         return;
@@ -495,7 +495,7 @@ async function proxyToWorker(
         code: "EXTRACTION_TIMEOUT",
         requestId,
         stage: "vercel_proxy_timeout",
-        message: "The media worker timed out while processing this request. Please try again.",
+        message: "The source or extraction server took too long to respond. Please try again later.",
       });
       return;
     }

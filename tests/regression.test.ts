@@ -771,8 +771,9 @@ describe("Relay comprehensive regression suite", () => {
       expect(recoveredTimeoutRes.body.media.title).toBe("Recovered From Primary Timeout");
       expect(timeoutRecoverSpy).toHaveBeenCalledTimes(2);
       const fallbackArgs = timeoutRecoverSpy.mock.calls[1][1];
-      expect(fallbackArgs).toContain("youtube:player_client=android_vr,tv_simply");
+      expect(fallbackArgs).toContain("youtube:player_client=android_vr");
       expect(fallbackArgs).not.toContain("--remote-components");
+      expect(fallbackArgs).not.toContain("--js-runtimes");
     } finally {
       timeoutRecoverSpy.mockRestore();
     }

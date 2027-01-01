@@ -288,7 +288,10 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
 
     const progressPanelInitial = container.querySelector('[aria-label="Inspection progress"]');
     expect(progressPanelInitial).not.toBeNull();
-    expect(progressPanelInitial?.textContent).toContain("Estimating remaining time...");
+    expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    expect(progressPanelInitial?.textContent).toContain("Inspecting media...");
+    expect(progressPanelInitial?.textContent).toContain("Estimating time remaining...");
+    expect(progressPanelInitial?.textContent).not.toContain("Detecting provider");
     expect(progressPanelInitial?.textContent).not.toMatch(/\d+\.\ds/);
 
     // Duplicate double-submit of same active URL must not restart a second fetch call
@@ -303,19 +306,22 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
     ).length;
     expect(inspectCallsAfter).toBe(inspectCallsBefore);
 
-    // Release SSE stream and wait for first SSE stage event with real history ETA
+    // Release SSE stream and wait for SSE stage events:
+    // UI keeps ONE unified indeterminate loading bar, does not show stage names,
+    // and updates ETA to "Estimated time remaining: ~XX seconds"
     releaseStream();
     await flush(60);
+    expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    const barEl = container.querySelector('[role="progressbar"]');
+    expect(barEl?.getAttribute("aria-valuetext")).toBe("Processing...");
     const etaNode = container.querySelector('[data-testid="inspection-eta-text"]');
-    expect(etaNode?.textContent).toContain("Estimated time remaining:");
+    expect(etaNode?.textContent).toMatch(/^Estimated time remaining: ~\d+ seconds?$/);
+    expect(container.querySelector('[aria-label="Inspection progress"]')?.textContent).not.toContain(
+      "Detecting provider"
+    );
 
-    // Wait for stream completion: media loads & "Inspection complete" shows cleanly
+    // Wait for stream completion: immediately removes loading bar and displays media
     await flush(160);
-    expect(container.textContent).toContain("Me at the zoo");
-    expect(container.textContent).toContain("Inspection complete");
-
-    // Completion banner clears after 1.5s while preserving media results
-    await flush(1600);
     expect(container.querySelector('[aria-label="Inspection progress"]')).toBeNull();
     expect(container.textContent).toContain("Me at the zoo");
 
@@ -423,7 +429,26 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
         ]);
       }
 
-      // Call 4 (older slow URL) vs Call 5 (newer fast URL)
+      // Call 4: timeout error returns 504 EXTRACTION_TIMEOUT with diagnostic details
+      if (body.url.includes("TIMEOUT1234")) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({
+            type: "error",
+            status: 504,
+            error: {
+              ok: false,
+              code: "EXTRACTION_TIMEOUT",
+              message:
+                "The source or extraction server took too long to respond. Please try again later.",
+              stage: "ytdlp_inspect_timeout",
+              diagnosticDetail: "yt-dlp timed out after 27600 ms",
+              timings: { workerDurationMs: 46578 },
+            },
+          })}`,
+        ]);
+      }
+
+      // Call 5 (older slow URL) vs Call 6 (newer fast URL)
       if (body.url.includes("FIRST111111")) {
         return makeSseResponse(
           [
@@ -463,7 +488,7 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
       input.dispatchEvent(new Event("input", { bubbles: true }));
     };
 
-    // 1. Start queued inspection, verify queue stage text, then Cancel
+    // 1. Start queued inspection, verify single unified loading bar with indeterminate ETA, then Cancel
     await act(async () => {
       setReactInput("https://www.youtube.com/watch?v=CANCEL12345");
     });
@@ -471,7 +496,10 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
       form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
     await flush(30);
-    expect(container.textContent).toContain("Waiting for YouTube availability...");
+    expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+    expect(container.textContent).toContain("Inspecting media...");
+    expect(container.textContent).toContain("Estimating time remaining...");
+    expect(container.textContent).not.toContain("Waiting for YouTube availability...");
 
     const cancelBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Cancel"
@@ -535,7 +563,22 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
     await flush(30);
     expect(container.textContent).toContain("Other Provider Still Works");
 
-    // 4. Switching URLs mid-inspection cancels stale request
+    // 4. Timeout error displays clean message + Retry button, keeping durations inside collapsed Developer details
+    await act(async () => {
+      setReactInput("https://www.youtube.com/watch?v=TIMEOUT1234");
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush(30);
+    expect(container.textContent).toContain("Extraction timed out");
+    expect(container.textContent).toContain(
+      "The source or extraction server took too long to respond. Please try again later."
+    );
+    expect(container.textContent).not.toContain("46578 ms");
+    expect(container.textContent).not.toContain("ytdlp_inspect_timeout");
+
+    // 5. Switching URLs mid-inspection cancels stale request
     await act(async () => {
       setReactInput("https://www.youtube.com/watch?v=FIRST111111");
     });

@@ -378,10 +378,34 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
               ok: false,
               code: "RATE_LIMITED",
               message:
-                "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again.",
+                "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link.",
               stage: "ytdlp_inspect_error",
               retryAfterSeconds: 2,
               retryAt: new Date(Date.now() + 2000).toISOString(),
+              provider: {
+                id: "youtube",
+                name: "YouTube",
+                urlPatterns: ["youtube.com/watch?v=*"],
+                urlRecognitionSupported: true,
+                redirectResolutionSupported: true,
+                playlistSupported: false,
+                supportedMediaTypes: ["video", "audio"],
+                metadataSupported: true,
+                downloadPermitted: true,
+                audioExtractionPermitted: true,
+                qualitySelectionAvailable: true,
+                authRequired: "optional_api_key",
+                downloadMethods: [],
+                restrictions: "",
+                officialRoute: {
+                  label: "Google Takeout (download your own uploads)",
+                  url: "https://takeout.google.com/",
+                },
+              },
+              officialRoute: {
+                label: "Google Takeout (download your own uploads)",
+                url: "https://takeout.google.com/",
+              },
               diagnosticDetail:
                 "yt-dlp exit 1: ERROR: [youtube] 6ySoSwzF-7o: Sign in to confirm you're not a bot.",
             },
@@ -468,10 +492,16 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
     });
     await flush(30);
 
-    expect(container.textContent).toContain("Temporary provider issue");
+    expect(container.textContent).toContain("YouTube is temporarily unavailable");
     expect(container.textContent).toContain(
-      "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+      "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
     );
+    expect(container.textContent).toContain("Retry cooldown:");
+    expect(container.textContent).toContain(
+      "Availability is not guaranteed after the countdown"
+    );
+    expect(container.textContent).toContain("Try another provider link");
+    expect(container.textContent).toContain("Google Takeout (download your own uploads)");
     expect(input.value).toBe(ytRateUrl);
 
     const cooldownRetryBtn = Array.from(container.querySelectorAll("button")).find((b) =>
@@ -480,15 +510,22 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
     expect(cooldownRetryBtn).toBeTruthy();
     expect(cooldownRetryBtn?.disabled).toBe(true);
 
-    // Wait for 2s cooldown to expire and verify Retry unlocks cleanly
-    await flush(2200);
+    // Client-side cooldown guard: re-submitting YouTube during cooldown sends 0 network requests
+    const callsBeforeBlockedSubmit = callCount;
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(callCount).toBe(callsBeforeBlockedSubmit);
+
+    // Wait 2.1s for cooldown expiry and verify Retry becomes available
+    await flush(2100);
     const unlockedRetryBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Retry"
     ) as HTMLButtonElement | undefined;
     expect(unlockedRetryBtn).toBeTruthy();
     expect(unlockedRetryBtn?.disabled).toBe(false);
 
-    // 3. Other providers remain usable during / after cooldown
+    // 3. Other providers remain usable immediately during or after cooldown
     await act(async () => {
       setReactInput("https://soundcloud.com/forss/flickermood");
     });

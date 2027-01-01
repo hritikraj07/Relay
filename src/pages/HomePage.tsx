@@ -46,7 +46,22 @@ const ImportExportDialog = lazy(() =>
   }))
 );
 
-function getErrorHeading(code?: string): string {
+function isYouTubeUrlString(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+    return (
+      host === "youtube.com" ||
+      host === "m.youtube.com" ||
+      host === "music.youtube.com" ||
+      host === "youtu.be" ||
+      host === "youtube-nocookie.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getErrorHeading(code?: string, providerId?: ProviderId): string {
   switch (code) {
     case "INVALID_URL":
     case "UNKNOWN_PLATFORM":
@@ -98,6 +113,9 @@ function getErrorHeading(code?: string): string {
     case "MEDIA_UNAVAILABLE":
       return "No downloadable media";
     case "RATE_LIMITED":
+      return providerId === "youtube"
+        ? "YouTube is temporarily unavailable"
+        : "Temporary provider issue";
     case "PROVIDER_UNAVAILABLE":
       return "Temporary provider issue";
     case "NETWORK_ERROR":
@@ -151,7 +169,7 @@ function getRecoveryHint(code?: string): string | null {
     case "MEDIA_UNAVAILABLE":
       return "Verify the post still exists and contains an audio or video stream (text-only or image-only posts have no streams).";
     case "RATE_LIMITED":
-      return "Wait until the cooldown finishes before retrying YouTube, or paste a link from another provider.";
+      return "YouTube is limiting automated requests from our extraction server. Availability is not guaranteed after the countdown. You can also try another supported provider below.";
     case "PROVIDER_UNAVAILABLE":
       return "Wait a few moments and retry inspecting the URL.";
     case "NETWORK_ERROR":
@@ -196,6 +214,7 @@ export function HomePage() {
   const [errorInfo, setErrorInfo] = useState<{
     code?: string;
     httpStatus?: number;
+    providerId?: ProviderId;
     providerName?: string;
     message: string;
     stage?: string;
@@ -323,6 +342,38 @@ export function HomePage() {
       return;
     }
 
+    // Do not send repeated YouTube inspection requests while a YouTube rate-limit cooldown is active
+    if (
+      rateLimitCooldown &&
+      rateLimitCooldown.providerId === "youtube" &&
+      Date.now() < rateLimitCooldown.retryAtMs &&
+      isYouTubeUrlString(parsed.toString())
+    ) {
+      const remainingSec = Math.max(
+        1,
+        Math.ceil((rateLimitCooldown.retryAtMs - Date.now()) / 1000)
+      );
+      setCooldownNowMs(Date.now());
+      setErrorInfo((prev) => ({
+        code: "RATE_LIMITED",
+        httpStatus: 429,
+        providerId: "youtube",
+        providerName: "YouTube",
+        message:
+          "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link.",
+        stage: prev?.stage || "youtube_rate_limit_cooldown",
+        diagnosticDetail: prev?.diagnosticDetail,
+        retryAfterSeconds: remainingSec,
+        retryAt: new Date(rateLimitCooldown.retryAtMs).toISOString(),
+        officialRoute: prev?.officialRoute ?? {
+          label: "Google Takeout (download your own uploads)",
+          url: "https://takeout.google.com/",
+        },
+        resolution: prev?.resolution,
+      }));
+      return;
+    }
+
     // Prevent duplicate inspection while this exact URL is already in flight
     if (isInspecting && activeInspectUrlRef.current === parsed.toString()) {
       return;
@@ -380,7 +431,9 @@ export function HomePage() {
         );
       }
 
-      setRateLimitCooldown(null);
+      setRateLimitCooldown((prev) =>
+        prev && prev.providerId && prev.providerId !== response.capability.id ? prev : null
+      );
       setMedia(response.media ?? null);
       setResolution(response.resolution);
       setInspectionCapability(response.capabilityStatus);
@@ -409,6 +462,10 @@ export function HomePage() {
         if (err.instagramAuth) {
           setInstagramAuth(err.instagramAuth);
         }
+        const inferredProviderId =
+          err.provider?.id ?? (isYouTubeUrlString(trimmed) ? "youtube" : undefined);
+        const inferredProviderName =
+          err.provider?.name ?? (inferredProviderId === "youtube" ? "YouTube" : undefined);
         if (err.code === "RATE_LIMITED") {
           const parsedRetryAt = err.retryAt ? Date.parse(err.retryAt) : Number.NaN;
           const retryAtMs =
@@ -417,14 +474,15 @@ export function HomePage() {
               : Date.now() + Math.max(5, err.retryAfterSeconds ?? 30) * 1000;
           setRateLimitCooldown({
             retryAtMs,
-            providerId: err.provider?.id,
+            providerId: inferredProviderId,
           });
           setCooldownNowMs(Date.now());
         }
         setErrorInfo({
           code: err.code,
           httpStatus: err.status,
-          providerName: err.provider?.name,
+          providerId: inferredProviderId,
+          providerName: inferredProviderName,
           message: err.message,
           stage: err.stage,
           diagnosticDetail: err.diagnosticDetail,
@@ -592,10 +650,15 @@ export function HomePage() {
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
               <div className="flex min-w-0 flex-1 flex-col gap-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <AlertTitle>{getErrorHeading(errorInfo.code)}</AlertTitle>
-                  {errorInfo.capabilityStatus?.contentTypeLabel ? (
-                    <Badge variant="neutral">{errorInfo.capabilityStatus.contentTypeLabel}</Badge>
-                  ) : null}
+                  <AlertTitle>{getErrorHeading(errorInfo.code, errorInfo.providerId)}</AlertTitle>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {errorInfo.providerName ? (
+                      <Badge variant="neutral">{errorInfo.providerName}</Badge>
+                    ) : null}
+                    {errorInfo.capabilityStatus?.contentTypeLabel ? (
+                      <Badge variant="neutral">{errorInfo.capabilityStatus.contentTypeLabel}</Badge>
+                    ) : null}
+                  </div>
                 </div>
                 {errorInfo.resolution?.canonicalUrl && errorInfo.capabilityStatus?.urlResolved ? (
                   <p className="truncate font-mono-data text-xs text-[var(--muted-foreground)]">
@@ -623,19 +686,50 @@ export function HomePage() {
                     </Button>
                   ) : null}
                 </div>
-                {errorInfo.code === "RATE_LIMITED" && cooldownSecondsRemaining > 0 ? (
-                  <p className="text-xs font-medium text-[var(--muted-foreground)]">
-                    Retry available in {cooldownSecondsRemaining}{" "}
-                    {cooldownSecondsRemaining === 1 ? "second" : "seconds"} (
-                    {new Date(rateLimitCooldown!.retryAtMs).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      second: "2-digit",
-                    })}
-                    ). Other supported providers remain available.
-                  </p>
-                ) : null}
-                {getRecoveryHint(errorInfo.code) ? (
+                {errorInfo.code === "RATE_LIMITED" ? (
+                  <div className="flex flex-col gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] px-3 py-2.5 text-xs">
+                    {cooldownSecondsRemaining > 0 ? (
+                      <p className="font-medium text-[var(--foreground)]">
+                        Retry cooldown: {cooldownSecondsRemaining}{" "}
+                        {cooldownSecondsRemaining === 1 ? "second" : "seconds"} (available at{" "}
+                        {new Date(rateLimitCooldown!.retryAtMs).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          second: "2-digit",
+                        })}
+                        )
+                      </p>
+                    ) : (
+                      <p className="font-medium text-[var(--foreground)]">
+                        Retry cooldown complete. You can retry now.
+                      </p>
+                    )}
+                    <p className="text-[var(--muted-foreground)]">
+                      Availability is not guaranteed after the countdown if YouTube continues limiting this server IP.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          const inputEl = document.getElementById("media-url-input") as HTMLInputElement | null;
+                          inputEl?.focus();
+                          inputEl?.select();
+                        }}
+                      >
+                        Try another provider link
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => setProvidersDialogOpen(true)}
+                        className="font-medium text-[var(--foreground)] underline decoration-[var(--border)] underline-offset-4 hover:decoration-[var(--foreground)]"
+                      >
+                        View supported providers
+                      </button>
+                    </div>
+                  </div>
+                ) : getRecoveryHint(errorInfo.code) ? (
                   <p className="text-xs text-[var(--muted-foreground)]">
                     {getRecoveryHint(errorInfo.code)}
                   </p>

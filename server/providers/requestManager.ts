@@ -319,7 +319,7 @@ export function buildRateLimitError(
 ): AppError {
   const message =
     providerId === "youtube"
-      ? "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+      ? "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
       : `${capability.name} temporarily rate-limited automated requests. Please wait before trying again.`;
 
   return new AppError("RATE_LIMITED", message, 429, capability, {

@@ -296,7 +296,7 @@ function mapYtDlpError(
     const retryAfterSeconds = extractRetryAfterSeconds(lower);
     const rateMessage =
       capability.id === "youtube"
-        ? "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+        ? "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
         : "The source platform temporarily rate-limited requests. Please wait before trying again.";
     return new AppError("RATE_LIMITED", rateMessage, 429, capability, {
       ...diagOpts,
@@ -310,7 +310,7 @@ function mapYtDlpError(
   ) {
     const rateMessage =
       capability.id === "youtube"
-        ? "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+        ? "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
         : "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.";
     return new AppError("RATE_LIMITED", rateMessage, 429, capability, diagOpts);
   }

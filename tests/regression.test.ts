@@ -877,8 +877,9 @@ describe("Relay comprehensive regression suite", () => {
       expect(r1.status).toBe(429);
       expect(r1.body.code).toBe("RATE_LIMITED");
       expect(r1.body.message).toBe(
-        "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+        "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
       );
+      expect(r1.body.officialRoute?.url).toBe("https://takeout.google.com/");
       expect(r1.body.retryAfterSeconds).toBeGreaterThanOrEqual(1);
       expect(r1.body.retryAt).toBeTruthy();
       expect(r1.headers["retry-after"]).toBeTruthy();

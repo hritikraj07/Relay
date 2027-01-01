@@ -1,5 +1,6 @@
 import type {
   InspectionCapabilityStatus,
+  InspectionEtaEstimate,
   InstagramUiState,
   MediaMetadata,
   ProcessingState,
@@ -11,12 +12,21 @@ import { config } from "../config/env.js";
 import { instagramAuth } from "../services/instagramAuth.js";
 import { jobStore } from "../services/jobStore.js";
 import { resolveUniversalUrl } from "../url/universalResolver.js";
-import { AppError } from "../utils/errors.js";
+import { AppError, isAppError } from "../utils/errors.js";
 import { archiveOrgProvider } from "./archiveOrg.js";
 import { directMediaProvider } from "./directMedia.js";
 import { facebookProvider } from "./facebook.js";
 import { instagramProvider } from "./instagram.js";
 import { redditProvider } from "./reddit.js";
+import {
+  buildRateLimitError,
+  getProviderCooldownState,
+  getProviderEtaEstimate,
+  recordProviderRateLimit,
+  recordProviderSuccess,
+  resetProviderRequestStates,
+  runWithProviderSlot,
+} from "./requestManager.js";
 import { tiktokProvider, xProvider } from "./restricted.js";
 import { soundcloudProvider } from "./soundcloud.js";
 import type { MediaProvider } from "./types.js";
@@ -36,7 +46,7 @@ const PROVIDERS: MediaProvider[] = [
   directMediaProvider,
 ];
 
-const DOWNLOADABLE_CACHE_TTL_MS = 5 * 60 * 1000;
+const DOWNLOADABLE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export interface InspectMediaResult {
   media?: MediaMetadata;
@@ -58,6 +68,8 @@ interface CacheEntry {
 
 const metadataCache = new Map<string, CacheEntry>();
 
+type StageListener = (stage: ProcessingState, detail: string) => void;
+
 interface InFlightEntry {
   promise: Promise<{
     media?: MediaMetadata;
@@ -68,12 +80,16 @@ interface InFlightEntry {
   }>;
   subscribers: number;
   controller: AbortController;
+  currentStage: ProcessingState;
+  currentDetail: string;
+  listeners: Set<StageListener>;
 }
 
 const inFlightInspections = new Map<string, InFlightEntry>();
 
 export function clearInspectionCache(): void {
   metadataCache.clear();
+  resetProviderRequestStates();
 }
 
 export function getAllProviderCapabilities(): ProviderCapability[] {
@@ -107,7 +123,12 @@ function buildCacheKey(providerId: ProviderId, canonicalUrl: string): string {
 export interface InspectMediaOptions {
   signal?: AbortSignal;
   bypassCache?: boolean;
-  onStage?: (stage: ProcessingState, detail?: string, providerId?: ProviderId) => void;
+  onStage?: (
+    stage: ProcessingState,
+    detail?: string,
+    providerId?: ProviderId,
+    eta?: InspectionEtaEstimate
+  ) => void;
 }
 
 export async function inspectMediaUrl(
@@ -121,12 +142,15 @@ export async function inspectMediaUrl(
 
   const signal = opts.signal;
   const onStage = opts.onStage;
+  const inspectStartedAt = Date.now();
 
+  let emittedDetecting = false;
   const resolution = await resolveUniversalUrl(rawUrl, {
     signal,
     onStage: (stage) => {
-      if (stage === "detecting_platform") {
-        onStage?.("detecting_platform", "Detecting media provider");
+      if (stage === "detecting_platform" && !emittedDetecting) {
+        emittedDetecting = true;
+        onStage?.("detecting_platform", "Detecting provider");
       } else if (stage === "resolving_shared_link") {
         onStage?.("resolving_shared_link", "Resolving shared link");
       }
@@ -154,6 +178,7 @@ export async function inspectMediaUrl(
     );
   }
 
+  const providerId = provider.capability.id;
   await provider.validate(resolution);
 
   const buildSuccessStatus = (media: MediaMetadata): InspectionCapabilityStatus => ({
@@ -179,11 +204,23 @@ export async function inspectMediaUrl(
     reason: "Authorized metadata and download formats are available.",
   });
 
-  const cacheKey = buildCacheKey(provider.capability.id, resolution.canonicalUrl);
+  onStage?.(
+    "checking_cache",
+    "Checking cached metadata",
+    providerId,
+    getProviderEtaEstimate(providerId, { elapsedMs: Date.now() - inspectStartedAt })
+  );
+
+  const cacheKey = buildCacheKey(providerId, resolution.canonicalUrl);
   if (!opts.bypassCache) {
     const hit = metadataCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
-      onStage?.("loading_formats", "Loaded cached format options", provider.capability.id);
+      onStage?.(
+        "preparing_options",
+        "Preparing download options",
+        providerId,
+        getProviderEtaEstimate(providerId, { cached: true })
+      );
       const media = hit.media
         ? { ...hit.media, sourceUrl: resolution.originalUrl }
         : undefined;
@@ -199,74 +236,170 @@ export async function inspectMediaUrl(
     }
   }
 
-  onStage?.("fetching_metadata", "Resolving media metadata", provider.capability.id);
-
   let inFlight = inFlightInspections.get(cacheKey);
   if (!inFlight) {
+    // Check active provider cooldown before queueing or spawning any extraction process
+    const cooldown = getProviderCooldownState(providerId);
+    if (cooldown.active && cooldown.retryAt) {
+      throw buildRateLimitError(
+        providerId,
+        provider.capability,
+        {
+          retryAfterSeconds: cooldown.retryAfterSeconds,
+          retryAt: cooldown.retryAt,
+          diagnosticDetail: cooldown.diagnosticDetail,
+        },
+        providerId === "youtube" ? "youtube_rate_limit_cooldown" : "provider_rate_limit_cooldown"
+      );
+    }
+
     const sharedController = new AbortController();
-    const run = (async () => {
+    const listeners = new Set<StageListener>();
+    const entry: InFlightEntry = {
+      promise: undefined as unknown as InFlightEntry["promise"],
+      subscribers: 0,
+      controller: sharedController,
+      currentStage: "fetching_metadata",
+      currentDetail: "Inspecting media metadata",
+      listeners,
+    };
+
+    const broadcastStage = (stage: ProcessingState, detail: string) => {
+      entry.currentStage = stage;
+      entry.currentDetail = detail;
+      for (const listener of listeners) {
+        listener(stage, detail);
+      }
+    };
+
+    entry.promise = (async () => {
       try {
-        const extractStart = Date.now();
-        let payload: {
-          media?: MediaMetadata;
-          capability: ProviderCapability;
-          capabilityStatus: InspectionCapabilityStatus;
-          instagramState?: InstagramUiState;
-        };
+        return await runWithProviderSlot(providerId, provider.capability, {
+          signal: sharedController.signal,
+          onQueueWait: (info) => {
+            const label =
+              info.reason === "provider_throttle" && providerId === "youtube"
+                ? "Waiting for YouTube availability..."
+                : "Waiting for an available extraction slot...";
+            broadcastStage("queued", label);
+          },
+          fn: async () => {
+            broadcastStage("fetching_metadata", "Inspecting media metadata");
+            const extractStart = Date.now();
+            let payload: {
+              media?: MediaMetadata;
+              capability: ProviderCapability;
+              capabilityStatus: InspectionCapabilityStatus;
+              instagramState?: InstagramUiState;
+            };
 
-        if (provider.inspect) {
-          const inspected = await provider.inspect(resolution, sharedController.signal);
-          payload = {
-            media: inspected.media,
-            capability: provider.capability,
-            capabilityStatus: inspected.capabilityStatus,
-            instagramState: inspected.instagramState,
-          };
-        } else {
-          const media = await provider.getMetadata(resolution, sharedController.signal);
-          payload = {
-            media,
-            capability: provider.capability,
-            capabilityStatus: buildSuccessStatus(media),
-          };
-        }
+            try {
+              if (provider.inspect) {
+                const inspected = await provider.inspect(
+                  resolution,
+                  sharedController.signal,
+                  (stage, detail) => {
+                    broadcastStage(
+                      stage,
+                      detail ||
+                        (stage === "loading_formats"
+                          ? "Discovering available formats"
+                          : stage === "retrying_fallback"
+                            ? "Waiting for provider response..."
+                            : "Inspecting media metadata")
+                    );
+                  }
+                );
+                payload = {
+                  media: inspected.media,
+                  capability: provider.capability,
+                  capabilityStatus: inspected.capabilityStatus,
+                  instagramState: inspected.instagramState,
+                };
+              } else {
+                const media = await provider.getMetadata(
+                  resolution,
+                  sharedController.signal,
+                  (stage, detail) => {
+                    broadcastStage(
+                      stage,
+                      detail ||
+                        (stage === "loading_formats"
+                          ? "Discovering available formats"
+                          : stage === "retrying_fallback"
+                            ? "Waiting for provider response..."
+                            : "Inspecting media metadata")
+                    );
+                  }
+                );
+                payload = {
+                  media,
+                  capability: provider.capability,
+                  capabilityStatus: buildSuccessStatus(media),
+                };
+              }
+            } catch (err) {
+              if (isAppError(err) && err.code === "RATE_LIMITED") {
+                const recorded = recordProviderRateLimit(providerId, {
+                  retryAfterSeconds: err.retryAfterSeconds,
+                  diagnosticDetail: err.diagnosticDetail,
+                });
+                throw new AppError(
+                  "RATE_LIMITED",
+                  err.message,
+                  429,
+                  provider.capability,
+                  {
+                    stage: err.stage || "ytdlp_inspect_error",
+                    diagnosticDetail: err.diagnosticDetail,
+                    retryAfterSeconds: recorded.retryAfterSeconds,
+                    retryAt: recorded.retryAt,
+                    resolution: err.resolution ?? resolution,
+                    capabilityStatus: err.capabilityStatus,
+                  }
+                );
+              }
+              throw err;
+            }
 
-        const extractionMs = Date.now() - extractStart;
+            const extractionMs = Date.now() - extractStart;
 
-        // Cache only genuine downloadable inspections from public/non-ephemeral sources
-        // (skip preview-only fallbacks and local Data Export / connected-account Instagram responses).
-        const isEphemeralInstagram =
-          provider.capability.id === "instagram" &&
-          Boolean(
-            payload.media?.videoFormats.some((f) => f.id.startsWith("iglocal:")) ||
-              instagramAuth.getAuthStatus().connected
-          );
+            // Cache only genuine downloadable inspections from public/non-ephemeral sources
+            const isEphemeralInstagram =
+              providerId === "instagram" &&
+              Boolean(
+                payload.media?.videoFormats.some((f) => f.id.startsWith("iglocal:")) ||
+                  instagramAuth.getAuthStatus().connected
+              );
 
-        if (payload.media && payload.capabilityStatus.formatsAvailable && !isEphemeralInstagram) {
-          if (metadataCache.size > 150) {
-            const oldestKey = metadataCache.keys().next().value;
-            if (oldestKey) metadataCache.delete(oldestKey);
-          }
-          metadataCache.set(cacheKey, {
-            ...payload,
-            expiresAt: Date.now() + DOWNLOADABLE_CACHE_TTL_MS,
-          });
-        }
+            if (
+              payload.media &&
+              payload.capabilityStatus.formatsAvailable &&
+              !isEphemeralInstagram
+            ) {
+              recordProviderSuccess(providerId, extractionMs);
+              if (metadataCache.size > 150) {
+                const oldestKey = metadataCache.keys().next().value;
+                if (oldestKey) metadataCache.delete(oldestKey);
+              }
+              metadataCache.set(cacheKey, {
+                ...payload,
+                expiresAt: Date.now() + DOWNLOADABLE_CACHE_TTL_MS,
+              });
+            }
 
-        return { ...payload, extractionMs };
+            return { ...payload, extractionMs };
+          },
+        });
       } finally {
-        if (inFlightInspections.get(cacheKey) === inFlight) {
+        if (inFlightInspections.get(cacheKey) === entry) {
           inFlightInspections.delete(cacheKey);
         }
       }
     })();
 
-    inFlight = {
-      promise: run,
-      subscribers: 0,
-      controller: sharedController,
-    };
-    inFlightInspections.set(cacheKey, inFlight);
+    inFlight = entry;
+    inFlightInspections.set(cacheKey, entry);
   }
 
   let settled = false;
@@ -277,10 +410,30 @@ export async function inspectMediaUrl(
       })
     : null;
 
+  const listener: StageListener = (stage, detail) => {
+    const cooldown = getProviderCooldownState(providerId);
+    onStage?.(
+      stage,
+      detail,
+      providerId,
+      getProviderEtaEstimate(providerId, {
+        elapsedMs: Date.now() - inspectStartedAt,
+        stage,
+        cooldownRemainingMs: cooldown.active ? cooldown.retryAfterSeconds * 1000 : undefined,
+      })
+    );
+  };
+
   inFlight.subscribers += 1;
+  inFlight.listeners.add(listener);
+
+  // Immediately inform this caller of current stage
+  listener(inFlight.currentStage, inFlight.currentDetail);
+
   const onCallerAbort = () => {
     if (settled) return;
     settled = true;
+    inFlight!.listeners.delete(listener);
     inFlight!.subscribers -= 1;
     if (inFlight!.subscribers <= 0) {
       inFlight!.controller.abort();
@@ -304,7 +457,17 @@ export async function inspectMediaUrl(
       ? await Promise.race([inFlight.promise, abortPromise])
       : await inFlight.promise;
     settled = true;
-    onStage?.("loading_formats", "Discovering available formats", provider.capability.id);
+    onStage?.(
+      "preparing_options",
+      "Preparing download options",
+      providerId,
+      {
+        estimatedTotalMs: 250,
+        estimatedRemainingMs: 100,
+        source: "history",
+        sampleCount: 1,
+      }
+    );
     const media = result.media
       ? { ...result.media, sourceUrl: resolution.originalUrl }
       : undefined;
@@ -319,6 +482,7 @@ export async function inspectMediaUrl(
     };
   } finally {
     settled = true;
+    inFlight.listeners.delete(listener);
     if (signal) {
       signal.removeEventListener("abort", onCallerAbort);
     }

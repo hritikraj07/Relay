@@ -54,12 +54,19 @@ export function errorHandler(
   }
 
   if (isAppError(err)) {
+    if (typeof err.retryAfterSeconds === "number" && err.retryAfterSeconds > 0) {
+      res.setHeader("Retry-After", String(err.retryAfterSeconds));
+    }
     const payload: ApiErrorResponse = {
       ok: false,
       code: err.code,
       message: err.message,
       ...(err.stage ? { stage: err.stage } : {}),
       ...(err.diagnosticDetail ? { diagnosticDetail: err.diagnosticDetail } : {}),
+      ...(typeof err.retryAfterSeconds === "number"
+        ? { retryAfterSeconds: err.retryAfterSeconds }
+        : {}),
+      ...(err.retryAt ? { retryAt: err.retryAt } : {}),
       provider: err.provider,
       officialRoute: err.provider?.officialRoute,
       instagramState: err.instagramState,

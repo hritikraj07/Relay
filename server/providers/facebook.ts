@@ -11,6 +11,7 @@ import type {
   PrepareDownloadParams,
   PreparedDownloadResult,
   ProviderInspectionResult,
+  ProviderStageCallback,
 } from "./types.js";
 
 function getFacebookContentTypeLabel(ref: ResolvedMediaReference): string {
@@ -196,14 +197,15 @@ export const facebookProvider: MediaProvider = {
 
   async inspect(
     ref: ResolvedMediaReference,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onStage?: ProviderStageCallback
   ): Promise<ProviderInspectionResult> {
     await this.validate(ref);
     const targetUrl = ref.canonicalUrl;
     const attemptedMethods: RetrievalMethodAttempt[] = [];
 
     try {
-      const info = await inspectWithYtDlp(targetUrl, this.capability, signal);
+      const info = await inspectWithYtDlp(targetUrl, this.capability, signal, onStage);
       const media = buildYtDlpMetadata({
         info,
         providerId: "facebook",
@@ -325,8 +327,12 @@ export const facebookProvider: MediaProvider = {
     }
   },
 
-  async getMetadata(ref: ResolvedMediaReference, signal?: AbortSignal): Promise<MediaMetadata> {
-    const result = await this.inspect!(ref, signal);
+  async getMetadata(
+    ref: ResolvedMediaReference,
+    signal?: AbortSignal,
+    onStage?: ProviderStageCallback
+  ): Promise<MediaMetadata> {
+    const result = await this.inspect!(ref, signal, onStage);
     if (!result.media) {
       throw new AppError("NO_DOWNLOADABLE_MEDIA", result.capabilityStatus.reason, 404, this.capability, {
         resolution: ref,

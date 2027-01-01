@@ -19,6 +19,8 @@ export class AppError extends Error {
   readonly capabilityStatus?: InspectionCapabilityStatus;
   readonly stage?: string;
   readonly diagnosticDetail?: string;
+  readonly retryAfterSeconds?: number;
+  readonly retryAt?: string;
 
   constructor(
     code: ErrorCode,
@@ -32,6 +34,8 @@ export class AppError extends Error {
       capabilityStatus?: InspectionCapabilityStatus;
       stage?: string;
       diagnosticDetail?: string;
+      retryAfterSeconds?: number;
+      retryAt?: string;
     }
   ) {
     super(message);
@@ -45,6 +49,8 @@ export class AppError extends Error {
     this.capabilityStatus = options?.capabilityStatus;
     this.stage = options?.stage;
     this.diagnosticDetail = options?.diagnosticDetail;
+    this.retryAfterSeconds = options?.retryAfterSeconds;
+    this.retryAt = options?.retryAt;
   }
 }
 

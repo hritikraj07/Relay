@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import type {
   AudioFormatOption,
   MediaMetadata,
+  ProcessingState,
   ProviderCapability,
   ProviderId,
   VideoFormatOption,
@@ -12,7 +13,7 @@ import type {
 import { config } from "../config/env.js";
 import { validateAndNormalizeExternalUrl } from "../security/ssrf.js";
 import { parseDurationSeconds } from "../utils/duration.js";
-import { AppError } from "../utils/errors.js";
+import { AppError, isAppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { logger, redactUrl } from "../utils/logger.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
@@ -219,6 +220,20 @@ function sanitizeYtDlpStderr(stderr: string): string {
   return redacted.slice(0, 240);
 }
 
+function extractRetryAfterSeconds(stderr: string): number | undefined {
+  const minMatch = stderr.match(/wait\s+(?:about\s+)?(\d+)\s+minute/i);
+  if (minMatch) {
+    const mins = Number.parseInt(minMatch[1], 10);
+    if (Number.isFinite(mins) && mins > 0) return Math.min(300, mins * 60);
+  }
+  const secMatch = stderr.match(/(?:retry[- ]after|wait)\s+(\d+)\s+second/i);
+  if (secMatch) {
+    const secs = Number.parseInt(secMatch[1], 10);
+    if (Number.isFinite(secs) && secs > 0) return Math.min(300, secs);
+  }
+  return undefined;
+}
+
 function mapYtDlpError(
   stderr: string,
   capability: ProviderCapability,
@@ -278,26 +293,26 @@ function mapYtDlpError(
     lower.includes("please wait a few minutes") ||
     lower.includes("rate limit exceeded")
   ) {
-    return new AppError(
-      "RATE_LIMITED",
-      "The source platform temporarily rate-limited requests. Please wait a few minutes and try again.",
-      429,
-      capability,
-      diagOpts
-    );
+    const retryAfterSeconds = extractRetryAfterSeconds(lower);
+    const rateMessage =
+      capability.id === "youtube"
+        ? "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+        : "The source platform temporarily rate-limited requests. Please wait before trying again.";
+    return new AppError("RATE_LIMITED", rateMessage, 429, capability, {
+      ...diagOpts,
+      retryAfterSeconds,
+    });
   }
   if (
     lower.includes("confirm you're not a bot") ||
     lower.includes("confirm you’re not a bot") ||
     lower.includes("not a bot")
   ) {
-    return new AppError(
-      "RATE_LIMITED",
-      "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.",
-      429,
-      capability,
-      diagOpts
-    );
+    const rateMessage =
+      capability.id === "youtube"
+        ? "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+        : "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.";
+    return new AppError("RATE_LIMITED", rateMessage, 429, capability, diagOpts);
   }
   if (
     lower.includes("sign in") ||
@@ -543,10 +558,30 @@ async function runYtDlpInspectOnce(
   return parsed;
 }
 
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AppError("CANCELLED", "Request was cancelled.", 499));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AppError("CANCELLED", "Request was cancelled.", 499));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function inspectWithYtDlp(
   url: string,
   capability: ProviderCapability,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onStage?: (stage: ProcessingState, detail?: string) => void
 ): Promise<YtDlpInfoJson> {
   const totalBudgetMs = Math.min(config.metadataTimeoutMs, 35_000);
   const startedAt = Date.now();
@@ -585,27 +620,32 @@ export async function inspectWithYtDlp(
     .toLowerCase()
     .replace(/[\u2018\u2019]/g, "'");
 
+  // Never retry immediately on RATE_LIMITED / bot challenges — fail fast cleanly so cooldown applies.
   const shouldRetryYoutubeFallback =
     capability.id === "youtube" &&
     !signal?.aborted &&
     (parsed
       ? !hasPlayableYtDlpFormats(parsed)
       : primaryError instanceof AppError &&
+        primaryError.code !== "RATE_LIMITED" &&
         (primaryError.code === "EXTRACTION_FAILED" ||
           primaryError.code === "PROCESSING_FAILED" ||
           primaryError.code === "ACCESS_RESTRICTED" ||
-          primaryError.code === "RATE_LIMITED" ||
           (primaryError.code === "VIDEO_UNAVAILABLE" &&
             normalizedPrimaryDiagnostic.includes("content isn't available"))));
 
   if (shouldRetryYoutubeFallback) {
     const remainingMs = totalBudgetMs - (Date.now() - startedAt);
     const fallbackTimeoutMs = Math.max(12_000, remainingMs);
+    onStage?.("retrying_fallback", "Retrying with alternate player client");
     logger.info("Retrying YouTube inspection with fallback player clients", {
       stage: "ytdlp_youtube_fallback",
       provider: capability.id,
       reason: primaryError instanceof AppError ? primaryError.code : "no_playable_formats",
     });
+
+    // Jittered pause before fallback retry to avoid bursting YouTube
+    await sleepWithAbort(350 + Math.round(Math.random() * 300), signal);
 
     const fallbackArgs = [
       ...baseArgs,
@@ -629,6 +669,9 @@ export async function inspectWithYtDlp(
       }
     } catch (fallbackErr) {
       if (!parsed) {
+        if (isAppError(fallbackErr) && fallbackErr.code === "RATE_LIMITED") {
+          throw fallbackErr;
+        }
         throw primaryError ?? fallbackErr;
       }
     }
@@ -645,6 +688,8 @@ export async function inspectWithYtDlp(
       capability
     );
   }
+
+  onStage?.("loading_formats", "Discovering available formats");
 
   if (parsed.drm) {
     throw new AppError(
@@ -1145,9 +1190,9 @@ export async function downloadWithYtDlp(
     const canRetryDownload =
       capability.id === "youtube" &&
       !signal.aborted &&
+      mappedErr.code !== "RATE_LIMITED" &&
       (mappedErr.code === "EXTRACTION_FAILED" ||
         mappedErr.code === "ACCESS_RESTRICTED" ||
-        mappedErr.code === "RATE_LIMITED" ||
         (mappedErr.code === "VIDEO_UNAVAILABLE" &&
           normDiag.includes("content isn't available")));
 

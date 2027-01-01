@@ -60,21 +60,25 @@ export function getProcessingStateLabel(state: ProcessingState): string {
     case "validating_url":
       return "Validating URL";
     case "connecting_worker":
-      return "Connecting to extraction worker";
+      return "Waiting for extraction worker";
     case "detecting_platform":
-      return "Detecting media provider";
+      return "Detecting provider";
+    case "checking_cache":
+      return "Checking cached metadata";
     case "identifying_source":
       return "Recognizing URL format";
     case "resolving_shared_link":
       return "Resolving shared link";
     case "fetching_metadata":
-      return "Resolving media metadata";
+      return "Inspecting media metadata";
     case "retrying_fallback":
-      return "Retrying extraction with alternate client";
+      return "Retrying extraction";
     case "loading_formats":
       return "Discovering available formats";
+    case "preparing_options":
+      return "Preparing download options";
     case "queued":
-      return "Queued";
+      return "Waiting for an available extraction slot...";
     case "preparing_media":
       return "Preparing media";
     case "processing":
@@ -85,7 +89,7 @@ export function getProcessingStateLabel(state: ProcessingState): string {
     case "downloading":
       return "Browser saving";
     case "completed":
-      return "Completed";
+      return "Inspection complete";
     case "failed":
       return "Failed";
     case "cancelled":

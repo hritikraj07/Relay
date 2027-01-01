@@ -613,6 +613,7 @@ describe("Relay comprehensive regression suite", () => {
     }
 
     // c) When both primary and fallback fail with extraction errors, return EXTRACTION_FAILED (not NO_DOWNLOADABLE_MEDIA)
+    clearInspectionCache();
     const failSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValue({
       exitCode: 1,
       stdout: "",
@@ -630,6 +631,7 @@ describe("Relay comprehensive regression suite", () => {
     }
 
     // d) Genuine removed media -> VIDEO_UNAVAILABLE (404), NOT NO_DOWNLOADABLE_MEDIA
+    clearInspectionCache();
     const removedSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
       exitCode: 1,
       stdout: "",
@@ -647,6 +649,7 @@ describe("Relay comprehensive regression suite", () => {
 
     // e) Curly apostrophe "This content isn’t available" retries YouTube fallback;
     //    succeeds when fallback client resolves formats, and returns VIDEO_UNAVAILABLE if all fail
+    clearInspectionCache();
     const contentUnavailableRecoverSpy = vi
       .spyOn(mediaTools, "runSafeBinary")
       .mockResolvedValueOnce({
@@ -684,6 +687,7 @@ describe("Relay comprehensive regression suite", () => {
       contentUnavailableRecoverSpy.mockRestore();
     }
 
+    clearInspectionCache();
     const contentUnavailableFailSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValue({
       exitCode: 1,
       stdout: "",
@@ -699,6 +703,7 @@ describe("Relay comprehensive regression suite", () => {
       contentUnavailableFailSpy.mockRestore();
     }
 
+    clearInspectionCache();
     const thisVideoUnavailSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
       exitCode: 1,
       stdout: "",
@@ -715,6 +720,7 @@ describe("Relay comprehensive regression suite", () => {
     }
 
     // f) Genuine streamless / image-only media -> NO_DOWNLOADABLE_MEDIA (404)
+    clearInspectionCache();
     const imageOnlySpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
       exitCode: 1,
       stdout: "",
@@ -731,6 +737,7 @@ describe("Relay comprehensive regression suite", () => {
     }
 
     // g) yt-dlp timeout -> EXTRACTION_TIMEOUT (504)
+    clearInspectionCache();
     const { AppError } = await import("../server/utils/errors.js");
     const timeoutSpy = vi
       .spyOn(mediaTools, "runSafeBinary")
@@ -802,6 +809,171 @@ describe("Relay comprehensive regression suite", () => {
       expect(streamRes.text).toContain('"type":"stage"');
       expect(streamRes.text).toContain('"type":"complete"');
       expect(binaryCalls).toBe(2);
+    } finally {
+      spy.mockRestore();
+      clearInspectionCache();
+    }
+  });
+
+  it("23. fails fast on YouTube 429 / bot-check without fallback retry, enforces cooldown without blocking other providers, and builds real ETA history", { timeout: 15000 }, async () => {
+    clearInspectionCache();
+    let binaryCalls = 0;
+    let lastBinaryArgs: string[] = [];
+
+    const spy = vi.spyOn(mediaTools, "runSafeBinary").mockImplementation(async (_bin, args) => {
+      binaryCalls += 1;
+      lastBinaryArgs = args;
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: "ERROR: [youtube] 6ySoSwzF-7o: Sign in to confirm you're not a bot.",
+      };
+    });
+
+    try {
+      // First YouTube request hits bot check: must NOT spawn a 2nd fallback yt-dlp process
+      const r1 = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=6ySoSwzF-7o" });
+      expect(r1.status).toBe(429);
+      expect(r1.body.code).toBe("RATE_LIMITED");
+      expect(r1.body.message).toBe(
+        "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
+      );
+      expect(r1.body.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+      expect(r1.body.retryAt).toBeTruthy();
+      expect(r1.headers["retry-after"]).toBeTruthy();
+      expect(binaryCalls).toBe(1);
+      expect(lastBinaryArgs).not.toContain("--remote-components");
+
+      // Immediate second uncached YouTube URL must fail fast from cooldown without spawning yt-dlp
+      const r2 = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=AnotherVid1" });
+      expect(r2.status).toBe(429);
+      expect(r2.body.code).toBe("RATE_LIMITED");
+      expect(r2.body.stage).toBe("youtube_rate_limit_cooldown");
+      expect(binaryCalls).toBe(1);
+
+      // Unrelated providers must NOT be blocked by YouTube's cooldown
+      spy.mockImplementationOnce(async () => {
+        binaryCalls += 1;
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            id: "flickermood",
+            title: "Flickermood",
+            uploader: "Forss",
+            duration: 190,
+            formats: [
+              { format_id: "mp3_128", ext: "mp3", acodec: "mp3", abr: 128, vcodec: "none" },
+            ],
+          }),
+        };
+      });
+      const scRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://soundcloud.com/forss/flickermood" });
+      expect(scRes.status).toBe(200);
+      expect(scRes.body.media.title).toBe("Flickermood");
+      expect(binaryCalls).toBe(2);
+
+      // Simultaneous different YouTube URLs serialize via slot queue (maxConcurrent=1) and allow abort cancellation
+      clearInspectionCache();
+      let releaseYtHold!: () => void;
+      const ytHold = new Promise<void>((resolve) => {
+        releaseYtHold = resolve;
+      });
+      spy
+        .mockImplementationOnce(async () => {
+          binaryCalls += 1;
+          await ytHold;
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              id: "queueFirst1",
+              title: "Queue First Video",
+              duration: 20,
+              formats: [{ format_id: "18", ext: "mp4", vcodec: "avc1", acodec: "mp4a.40.2", width: 640, height: 360 }],
+            }),
+          };
+        });
+
+      const { inspectMediaUrl } = await import("../server/providers/registry.js");
+      const firstPromise = inspectMediaUrl("https://www.youtube.com/watch?v=queueFirst1");
+      await new Promise((r) => setTimeout(r, 30));
+
+      const secondAbort = new AbortController();
+      let queuedSeen = false;
+      const secondPromise = inspectMediaUrl("https://www.youtube.com/watch?v=queueSecnd2", {
+        signal: secondAbort.signal,
+        onStage: (stage) => {
+          if (stage === "queued") queuedSeen = true;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(queuedSeen).toBe(true);
+      secondAbort.abort();
+      await expect(secondPromise).rejects.toMatchObject({ code: "CANCELLED" });
+
+      releaseYtHold();
+      const firstDone = await firstPromise;
+      expect(firstDone.media?.title).toBe("Queue First Video");
+      expect(binaryCalls).toBe(3);
+
+      // Cached YouTube inspection STILL succeeds even if YouTube later enters rate-limit cooldown
+      spy.mockImplementationOnce(async () => {
+        binaryCalls += 1;
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "ERROR: [youtube] triggr429xx: Sign in to confirm you're not a bot.",
+        };
+      });
+      const triggerRate = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=triggr429xx" });
+      expect(triggerRate.status).toBe(429);
+      const cachedDuringCooldown = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=queueFirst1" });
+      expect(cachedDuringCooldown.status).toBe(200);
+      expect(cachedDuringCooldown.body.cached).toBe(true);
+
+      // SSE stream builds history ETA after repeated successful non-cached SoundCloud inspections
+      clearInspectionCache();
+      spy.mockImplementation(async () => {
+        binaryCalls += 1;
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            id: "histTrack",
+            title: "History Track",
+            duration: 120,
+            formats: [{ format_id: "mp3", ext: "mp3", acodec: "mp3", abr: 128, vcodec: "none" }],
+          }),
+        };
+      });
+
+      const s1 = await request(app)
+        .post("/api/inspect/stream")
+        .send({ url: "https://soundcloud.com/artist/track-one" });
+      expect(s1.status).toBe(200);
+      expect(s1.text).toContain('"source":"conservative"');
+
+      // Run a second uncached track so history has >= 2 samples
+      await request(app)
+        .post("/api/inspect/stream")
+        .send({ url: "https://soundcloud.com/artist/track-two" });
+
+      const s3 = await request(app)
+        .post("/api/inspect/stream")
+        .send({ url: "https://soundcloud.com/artist/track-three" });
+      expect(s3.status).toBe(200);
+      expect(s3.text).toContain('"source":"history"');
     } finally {
       spy.mockRestore();
       clearInspectionCache();

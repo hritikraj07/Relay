@@ -1,7 +1,7 @@
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../server/index.js";
-import { inspectMediaUrl } from "../server/providers/registry.js";
+import { clearInspectionCache, inspectMediaUrl } from "../server/providers/registry.js";
 import { detectPlatformAndUrlPattern } from "../server/url/patterns.js";
 import { resolveHttpRedirects } from "../server/url/redirectResolver.js";
 import { resolveUniversalUrl } from "../server/url/universalResolver.js";
@@ -575,6 +575,7 @@ describe("End-to-end provider integration and regression checks", () => {
     ];
 
     for (const s of scenarios) {
+      clearInspectionCache();
       vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
         exitCode: 1,
         stdout: "",

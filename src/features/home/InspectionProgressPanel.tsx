@@ -1,4 +1,5 @@
 import type { ProcessingState } from "@shared/types";
+import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { getProcessingStateLabel } from "@/lib/format";
@@ -6,18 +7,25 @@ import { getProcessingStateLabel } from "@/lib/format";
 interface InspectionProgressPanelProps {
   phase: ProcessingState;
   stageLabel?: string | null;
-  elapsedMs: number;
+  etaText: string;
+  progressPercent: number | null;
   onCancel: () => void;
 }
 
 export function InspectionProgressPanel({
   phase,
   stageLabel,
-  elapsedMs,
+  etaText,
+  progressPercent,
   onCancel,
 }: InspectionProgressPanelProps) {
-  const secondsText = `${(elapsedMs / 1000).toFixed(1)}s`;
+  const isCompleted = phase === "completed";
   const activeLabel = stageLabel?.trim() || getProcessingStateLabel(phase);
+  const headingText = isCompleted
+    ? "Inspection complete"
+    : activeLabel.endsWith("...")
+      ? activeLabel
+      : `${activeLabel}...`;
 
   return (
     <section
@@ -27,31 +35,44 @@ export function InspectionProgressPanel({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-sm font-medium text-[var(--foreground)]">
-            {activeLabel}...
-          </span>
-          <span className="text-xs text-[var(--muted-foreground)]">
-            Inspecting remote metadata and stream formats without downloading the media file.
+          <div className="flex items-center gap-1.5">
+            {isCompleted ? (
+              <CheckCircle2
+                className="size-4 shrink-0 text-[var(--foreground)]"
+                aria-hidden="true"
+              />
+            ) : null}
+            <span className="text-sm font-medium text-[var(--foreground)]">
+              {headingText}
+            </span>
+          </div>
+          <span
+            data-testid="inspection-eta-text"
+            className="text-xs text-[var(--muted-foreground)]"
+          >
+            {etaText}
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <span className="font-mono-data text-xs text-[var(--muted-foreground)] tabular-nums">
-            {secondsText}
-          </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={onCancel}
-            className="min-h-11 sm:min-h-8"
-          >
-            Cancel
-          </Button>
-        </div>
+        {!isCompleted ? (
+          <div className="flex items-center gap-2.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onCancel}
+              className="min-h-11 sm:min-h-8"
+            >
+              Cancel
+            </Button>
+          </div>
+        ) : null}
       </div>
 
-      <Progress value={null} aria-label="Inspecting media URL" />
+      <Progress
+        value={isCompleted ? 100 : progressPercent}
+        aria-label={isCompleted ? "Inspection complete" : "Inspecting media URL"}
+      />
     </section>
   );
 }

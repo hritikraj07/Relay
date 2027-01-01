@@ -3,7 +3,7 @@ import { config } from "../config/env.js";
 import { safeFetch } from "../security/ssrf.js";
 import { AppError } from "../utils/errors.js";
 import { buildYtDlpMetadata, downloadWithYtDlp, inspectWithYtDlp } from "./ytdlpHelper.js";
-import type { MediaProvider, PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
+import type { MediaProvider, PrepareDownloadParams, PreparedDownloadResult, ProviderStageCallback } from "./types.js";
 
 const YOUTUBE_HOSTS = new Set([
   "youtube.com",
@@ -105,12 +105,16 @@ export const youtubeProvider: MediaProvider = {
     }
   },
 
-  async getMetadata(ref: ResolvedMediaReference, signal?: AbortSignal): Promise<MediaMetadata> {
+  async getMetadata(
+    ref: ResolvedMediaReference,
+    signal?: AbortSignal,
+    onStage?: ProviderStageCallback
+  ): Promise<MediaMetadata> {
     const targetUrl = ref.canonicalUrl;
     const videoId = ref.identifiers.videoId;
 
     const [info, official] = await Promise.all([
-      inspectWithYtDlp(targetUrl, this.capability, signal),
+      inspectWithYtDlp(targetUrl, this.capability, signal, onStage),
       videoId ? fetchOfficialYouTubeSnippet(videoId, signal) : Promise.resolve(null),
     ]);
 

@@ -3,6 +3,7 @@ import type {
   InspectionCapabilityStatus,
   InstagramUiState,
   MediaMetadata,
+  ProcessingState,
   ProviderCapability,
   ResolvedMediaReference,
   VideoFormatOption,
@@ -42,11 +43,21 @@ export interface ProviderInspectionResult {
   instagramState?: InstagramUiState;
 }
 
+export type ProviderStageCallback = (stage: ProcessingState, detail?: string) => void;
+
 export interface MediaProvider {
   readonly capability: ProviderCapability;
   canHandle(url: URL): boolean;
   validate(ref: ResolvedMediaReference): Promise<void>;
-  getMetadata(ref: ResolvedMediaReference, signal?: AbortSignal): Promise<MediaMetadata>;
-  inspect?(ref: ResolvedMediaReference, signal?: AbortSignal): Promise<ProviderInspectionResult>;
+  getMetadata(
+    ref: ResolvedMediaReference,
+    signal?: AbortSignal,
+    onStage?: ProviderStageCallback
+  ): Promise<MediaMetadata>;
+  inspect?(
+    ref: ResolvedMediaReference,
+    signal?: AbortSignal,
+    onStage?: ProviderStageCallback
+  ): Promise<ProviderInspectionResult>;
   prepareDownload(params: PrepareDownloadParams): Promise<PreparedDownloadResult>;
 }

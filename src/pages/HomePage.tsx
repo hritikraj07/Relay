@@ -2,10 +2,12 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ExternalLink, RotateCcw } from "lucide-react";
 import type {
   InspectionCapabilityStatus,
+  InspectionEtaEstimate,
   InstagramUiState,
   MediaMetadata,
   MediaTypeKind,
   ProcessingState,
+  ProviderId,
   ResolvedMediaReference,
 } from "@shared/types";
 import { TechnicalDetailsDisclosure } from "@/components/TechnicalDetailsDisclosure";
@@ -20,6 +22,11 @@ import { InstagramResolutionPanel } from "@/features/home/InstagramResolutionPan
 import { MediaPreviewPanel } from "@/features/home/MediaPreviewPanel";
 import { SupportedProvidersDialog } from "@/features/home/SupportedProvidersDialog";
 import { UrlInputForm } from "@/features/home/UrlInputForm";
+import {
+  computeInspectionProgressView,
+  recordClientInspectionDuration,
+  resolveEffectiveEta,
+} from "@/lib/inspectionEta";
 import { ApiClientError, inspectUrlStream } from "@/services/api";
 import { toast } from "sonner";
 
@@ -144,6 +151,7 @@ function getRecoveryHint(code?: string): string | null {
     case "MEDIA_UNAVAILABLE":
       return "Verify the post still exists and contains an audio or video stream (text-only or image-only posts have no streams).";
     case "RATE_LIMITED":
+      return "Wait until the cooldown finishes before retrying YouTube, or paste a link from another provider.";
     case "PROVIDER_UNAVAILABLE":
       return "Wait a few moments and retry inspecting the URL.";
     case "NETWORK_ERROR":
@@ -171,7 +179,14 @@ export function HomePage() {
   const [urlInput, setUrlInput] = useState("");
   const [phase, setPhase] = useState<ProcessingState>("idle");
   const [stageLabel, setStageLabel] = useState<string | null>(null);
-  const [elapsedMs, setElapsedMs] = useState(0);
+  const [serverEta, setServerEta] = useState<InspectionEtaEstimate | null>(null);
+  const [activeProviderId, setActiveProviderId] = useState<ProviderId | undefined>(undefined);
+  const [etaTickNow, setEtaTickNow] = useState<number>(() => Date.now());
+  const [rateLimitCooldown, setRateLimitCooldown] = useState<{
+    retryAtMs: number;
+    providerId?: ProviderId;
+  } | null>(null);
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [media, setMedia] = useState<MediaMetadata | null>(null);
   const [resolution, setResolution] = useState<ResolvedMediaReference | null>(null);
   const [inspectionCapability, setInspectionCapability] =
@@ -185,6 +200,8 @@ export function HomePage() {
     message: string;
     stage?: string;
     diagnosticDetail?: string;
+    retryAfterSeconds?: number;
+    retryAt?: string;
     requestDurationMs?: number;
     workerDurationMs?: number;
     officialRoute?: { label: string; url: string };
@@ -202,31 +219,76 @@ export function HomePage() {
   const abortRef = useRef<AbortController | null>(null);
   const inspectSeqRef = useRef<number>(0);
   const inspectStartedAtRef = useRef<number>(0);
+  const activeInspectUrlRef = useRef<string>("");
   const lastInspectedUrlRef = useRef<string>("");
+  const completeTimerRef = useRef<number | null>(null);
 
   const isInspecting =
     phase === "validating_url" ||
     phase === "connecting_worker" ||
     phase === "detecting_platform" ||
+    phase === "checking_cache" ||
     phase === "identifying_source" ||
     phase === "resolving_shared_link" ||
+    phase === "queued" ||
     phase === "fetching_metadata" ||
     phase === "retrying_fallback" ||
-    phase === "loading_formats";
+    phase === "loading_formats" ||
+    phase === "preparing_options";
+
+  const showProgressPanel = isInspecting || phase === "completed";
 
   useEffect(() => {
     if (!isInspecting) return;
+    setEtaTickNow(Date.now());
     const timer = window.setInterval(() => {
-      setElapsedMs(Math.max(0, Date.now() - inspectStartedAtRef.current));
-    }, 100);
+      setEtaTickNow(Date.now());
+    }, 250);
     return () => window.clearInterval(timer);
   }, [isInspecting]);
 
   useEffect(() => {
+    if (!rateLimitCooldown) return;
+    const tick = () => {
+      const now = Date.now();
+      setCooldownNowMs(now);
+      if (now >= rateLimitCooldown.retryAtMs) {
+        setRateLimitCooldown(null);
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [rateLimitCooldown]);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      if (completeTimerRef.current !== null) {
+        window.clearTimeout(completeTimerRef.current);
+      }
     };
   }, []);
+
+  const progressView = useMemo(() => {
+    const elapsedMs = Math.max(0, etaTickNow - inspectStartedAtRef.current);
+    const effective = resolveEffectiveEta({
+      providerId: activeProviderId,
+      serverEta,
+    });
+    return computeInspectionProgressView({
+      phase,
+      stageLabel,
+      elapsedMs,
+      estimatedTotalMs: effective.estimatedTotalMs,
+      source: effective.source,
+    });
+  }, [activeProviderId, etaTickNow, phase, serverEta, stageLabel]);
+
+  const cooldownSecondsRemaining = useMemo(() => {
+    if (!rateLimitCooldown) return 0;
+    return Math.max(0, Math.ceil((rateLimitCooldown.retryAtMs - cooldownNowMs) / 1000));
+  }, [cooldownNowMs, rateLimitCooldown]);
 
   const activeJob = useMemo(
     () => (activeJobId ? jobs.find((j) => j.id === activeJobId) ?? null : null),
@@ -261,9 +323,19 @@ export function HomePage() {
       return;
     }
 
+    // Prevent duplicate inspection while this exact URL is already in flight
+    if (isInspecting && activeInspectUrlRef.current === parsed.toString()) {
+      return;
+    }
+
     // Prevent duplicate inspection of the same already-loaded URL unless explicitly retried
     if (!options?.force && media && lastInspectedUrlRef.current === parsed.toString()) {
       return;
+    }
+
+    if (completeTimerRef.current !== null) {
+      window.clearTimeout(completeTimerRef.current);
+      completeTimerRef.current = null;
     }
 
     abortRef.current?.abort();
@@ -272,6 +344,7 @@ export function HomePage() {
     const seq = ++inspectSeqRef.current;
     const startedAt = Date.now();
     inspectStartedAtRef.current = startedAt;
+    activeInspectUrlRef.current = parsed.toString();
 
     setErrorInfo(null);
     setMedia(null);
@@ -280,26 +353,34 @@ export function HomePage() {
     setMediaInstagramState(null);
     setOfficialRouteInfo(undefined);
     setActiveJobId(null);
-    setElapsedMs(0);
-    setPhase("validating_url");
-    setStageLabel("Validating URL");
-
-    // Immediately transition to connecting to the extraction worker once syntax validation passes
+    setServerEta(null);
+    setActiveProviderId(undefined);
+    setEtaTickNow(startedAt);
     setPhase("connecting_worker");
-    setStageLabel("Connecting to extraction worker");
+    setStageLabel("Waiting for extraction worker");
 
     try {
-      const { response } = await inspectUrlStream(trimmed, {
+      const { response, requestDurationMs } = await inspectUrlStream(trimmed, {
         signal: controller.signal,
-        onStage: (nextStage, nextLabel) => {
+        onStage: (nextStage, nextLabel, nextProviderId, nextEta) => {
           if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
           setPhase(nextStage);
           setStageLabel(nextLabel);
+          if (nextProviderId) setActiveProviderId(nextProviderId);
+          if (nextEta) setServerEta(nextEta);
         },
       });
       if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
-      setPhase("loading_formats");
-      setStageLabel("Preparing download options");
+
+      activeInspectUrlRef.current = "";
+      if (!response.cached) {
+        recordClientInspectionDuration(
+          response.capability.id,
+          response.timings?.workerDurationMs ?? requestDurationMs
+        );
+      }
+
+      setRateLimitCooldown(null);
       setMedia(response.media ?? null);
       setResolution(response.resolution);
       setInspectionCapability(response.capabilityStatus);
@@ -308,17 +389,37 @@ export function HomePage() {
       );
       setOfficialRouteInfo(response.capability.officialRoute);
       lastInspectedUrlRef.current = parsed.toString();
-      setPhase("idle");
-      setStageLabel(null);
+      setPhase("completed");
+      setStageLabel("Inspection complete");
+      completeTimerRef.current = window.setTimeout(() => {
+        if (inspectSeqRef.current === seq) {
+          setPhase("idle");
+          setStageLabel(null);
+        }
+      }, 1500);
     } catch (err) {
       if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
+      activeInspectUrlRef.current = "";
       setPhase("failed");
       setStageLabel(null);
+      setServerEta(null);
       const requestDurationMs = Date.now() - startedAt;
 
       if (err instanceof ApiClientError) {
         if (err.instagramAuth) {
           setInstagramAuth(err.instagramAuth);
+        }
+        if (err.code === "RATE_LIMITED") {
+          const parsedRetryAt = err.retryAt ? Date.parse(err.retryAt) : Number.NaN;
+          const retryAtMs =
+            Number.isFinite(parsedRetryAt) && parsedRetryAt > Date.now()
+              ? parsedRetryAt
+              : Date.now() + Math.max(5, err.retryAfterSeconds ?? 30) * 1000;
+          setRateLimitCooldown({
+            retryAtMs,
+            providerId: err.provider?.id,
+          });
+          setCooldownNowMs(Date.now());
         }
         setErrorInfo({
           code: err.code,
@@ -327,6 +428,8 @@ export function HomePage() {
           message: err.message,
           stage: err.stage,
           diagnosticDetail: err.diagnosticDetail,
+          retryAfterSeconds: err.retryAfterSeconds,
+          retryAt: err.retryAt,
           requestDurationMs,
           workerDurationMs: err.timings?.workerDurationMs,
           officialRoute: err.officialRoute,
@@ -347,14 +450,24 @@ export function HomePage() {
   const handleCancelInspect = () => {
     abortRef.current?.abort();
     inspectSeqRef.current += 1;
+    activeInspectUrlRef.current = "";
+    if (completeTimerRef.current !== null) {
+      window.clearTimeout(completeTimerRef.current);
+      completeTimerRef.current = null;
+    }
     setPhase("idle");
     setStageLabel(null);
-    setElapsedMs(0);
+    setServerEta(null);
   };
 
   const handleClear = () => {
     abortRef.current?.abort();
     inspectSeqRef.current += 1;
+    activeInspectUrlRef.current = "";
+    if (completeTimerRef.current !== null) {
+      window.clearTimeout(completeTimerRef.current);
+      completeTimerRef.current = null;
+    }
     setUrlInput("");
     setMedia(null);
     setResolution(null);
@@ -364,7 +477,8 @@ export function HomePage() {
     setErrorInfo(null);
     setPhase("idle");
     setStageLabel(null);
-    setElapsedMs(0);
+    setServerEta(null);
+    setActiveProviderId(undefined);
     setActiveJobId(null);
     lastInspectedUrlRef.current = "";
   };
@@ -495,13 +609,32 @@ export function HomePage() {
                       type="button"
                       size="sm"
                       variant="outline"
+                      disabled={
+                        errorInfo.code === "RATE_LIMITED" && cooldownSecondsRemaining > 0
+                      }
                       onClick={() => void handleInspect(urlInput, { force: true })}
                     >
                       <RotateCcw className="size-3.5" aria-hidden="true" />
-                      <span>Retry</span>
+                      <span>
+                        {errorInfo.code === "RATE_LIMITED" && cooldownSecondsRemaining > 0
+                          ? `Retry in ${cooldownSecondsRemaining}s`
+                          : "Retry"}
+                      </span>
                     </Button>
                   ) : null}
                 </div>
+                {errorInfo.code === "RATE_LIMITED" && cooldownSecondsRemaining > 0 ? (
+                  <p className="text-xs font-medium text-[var(--muted-foreground)]">
+                    Retry available in {cooldownSecondsRemaining}{" "}
+                    {cooldownSecondsRemaining === 1 ? "second" : "seconds"} (
+                    {new Date(rateLimitCooldown!.retryAtMs).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                    })}
+                    ). Other supported providers remain available.
+                  </p>
+                ) : null}
                 {getRecoveryHint(errorInfo.code) ? (
                   <p className="text-xs text-[var(--muted-foreground)]">
                     {getRecoveryHint(errorInfo.code)}
@@ -539,25 +672,28 @@ export function HomePage() {
         )
       ) : null}
 
-      {isInspecting ? (
+      {showProgressPanel ? (
         <div className="flex flex-col gap-4">
           <InspectionProgressPanel
             phase={phase}
             stageLabel={stageLabel}
-            elapsedMs={elapsedMs}
+            etaText={progressView.etaText}
+            progressPercent={progressView.progressPercent}
             onCancel={handleCancelInspect}
           />
-          <div
-            aria-hidden="true"
-            className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row sm:p-5"
-          >
-            <Skeleton className="aspect-video w-full sm:w-52 shrink-0" />
-            <div className="flex flex-1 flex-col gap-2.5">
-              <Skeleton className="h-5 w-32" />
-              <Skeleton className="h-6 w-3/4" />
-              <Skeleton className="h-4 w-1/2" />
+          {isInspecting ? (
+            <div
+              aria-hidden="true"
+              className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row sm:p-5"
+            >
+              <Skeleton className="aspect-video w-full sm:w-52 shrink-0" />
+              <div className="flex flex-1 flex-col gap-2.5">
+                <Skeleton className="h-5 w-32" />
+                <Skeleton className="h-6 w-3/4" />
+                <Skeleton className="h-4 w-1/2" />
+              </div>
             </div>
-          </div>
+          ) : null}
         </div>
       ) : null}
 

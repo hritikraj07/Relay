@@ -161,12 +161,14 @@ export type ProcessingState =
   | "validating_url"
   | "connecting_worker"
   | "detecting_platform"
+  | "checking_cache"
   | "identifying_source"
   | "resolving_shared_link"
+  | "queued"
   | "fetching_metadata"
   | "retrying_fallback"
   | "loading_formats"
-  | "queued"
+  | "preparing_options"
   | "preparing_media"
   | "processing"
   | "download_ready"
@@ -229,6 +231,15 @@ export interface InspectUrlResponse {
   timings?: InspectionTimings;
 }
 
+export interface InspectionEtaEstimate {
+  estimatedTotalMs: number | null;
+  estimatedRemainingMs: number | null;
+  source: "cache" | "history" | "conservative" | "cooldown" | "unknown";
+  sampleCount: number;
+  queuedAhead?: number;
+  cooldownRemainingMs?: number;
+}
+
 export type InspectionStreamEvent =
   | {
       type: "stage";
@@ -236,6 +247,7 @@ export type InspectionStreamEvent =
       label: string;
       providerId?: ProviderId;
       elapsedMs: number;
+      eta?: InspectionEtaEstimate;
     }
   | {
       type: "complete";
@@ -399,6 +411,8 @@ export interface ApiErrorResponse {
   requestId?: string;
   stage?: string;
   diagnosticDetail?: string;
+  retryAfterSeconds?: number;
+  retryAt?: string;
   timings?: InspectionTimings;
   provider?: ProviderCapability;
   officialRoute?: {

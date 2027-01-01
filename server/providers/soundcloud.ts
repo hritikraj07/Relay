@@ -1,7 +1,7 @@
 import type { MediaMetadata, ResolvedMediaReference } from "../../shared/types.js";
 import { AppError } from "../utils/errors.js";
 import { buildYtDlpMetadata, downloadWithYtDlp, inspectWithYtDlp } from "./ytdlpHelper.js";
-import type { MediaProvider, PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
+import type { MediaProvider, PrepareDownloadParams, PreparedDownloadResult, ProviderStageCallback } from "./types.js";
 
 export const soundcloudProvider: MediaProvider = {
   capability: {
@@ -49,9 +49,13 @@ export const soundcloudProvider: MediaProvider = {
     }
   },
 
-  async getMetadata(ref: ResolvedMediaReference, signal?: AbortSignal): Promise<MediaMetadata> {
+  async getMetadata(
+    ref: ResolvedMediaReference,
+    signal?: AbortSignal,
+    onStage?: ProviderStageCallback
+  ): Promise<MediaMetadata> {
     const normalizedUrl = ref.canonicalUrl;
-    const info = await inspectWithYtDlp(normalizedUrl, this.capability, signal);
+    const info = await inspectWithYtDlp(normalizedUrl, this.capability, signal, onStage);
     const media = buildYtDlpMetadata({
       info,
       providerId: "soundcloud",

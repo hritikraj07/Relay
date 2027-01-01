@@ -192,13 +192,14 @@ apiRouter.post("/inspect/stream", inspectRateLimiter, async (req, res) => {
   try {
     const result = await inspectMediaUrl(body.url, {
       signal: controller.signal,
-      onStage: (stage, label, providerId) => {
+      onStage: (stage, label, providerId, eta) => {
         emit({
           type: "stage",
           stage,
           label: label || stage,
           providerId,
           elapsedMs: Date.now() - startedAt,
+          ...(eta ? { eta } : {}),
         });
       },
     });
@@ -244,6 +245,10 @@ apiRouter.post("/inspect/stream", inspectRateLimiter, async (req, res) => {
             requestId,
             ...(err.stage ? { stage: err.stage } : {}),
             ...(err.diagnosticDetail ? { diagnosticDetail: err.diagnosticDetail } : {}),
+            ...(typeof err.retryAfterSeconds === "number"
+              ? { retryAfterSeconds: err.retryAfterSeconds }
+              : {}),
+            ...(err.retryAt ? { retryAt: err.retryAt } : {}),
             timings: { workerDurationMs },
             provider: err.provider,
             officialRoute: err.provider?.officialRoute,

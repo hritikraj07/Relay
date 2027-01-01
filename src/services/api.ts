@@ -4,6 +4,7 @@ import type {
   FilenameConvention,
   InspectUrlResponse,
   InspectionCapabilityStatus,
+  InspectionEtaEstimate,
   InspectionStreamEvent,
   InspectionTimings,
   InstagramAuthStatus,
@@ -26,6 +27,8 @@ export class ApiClientError extends Error {
   readonly requestId?: string;
   readonly stage?: string;
   readonly diagnosticDetail?: string;
+  readonly retryAfterSeconds?: number;
+  readonly retryAt?: string;
   readonly timings?: InspectionTimings;
   readonly provider?: ProviderCapability;
   readonly officialRoute?: { label: string; url: string };
@@ -42,6 +45,8 @@ export class ApiClientError extends Error {
     this.requestId = payload.requestId;
     this.stage = payload.stage;
     this.diagnosticDetail = payload.diagnosticDetail;
+    this.retryAfterSeconds = payload.retryAfterSeconds;
+    this.retryAt = payload.retryAt;
     this.timings = payload.timings;
     this.provider = payload.provider;
     this.officialRoute = payload.officialRoute;
@@ -61,11 +66,21 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
     },
   });
 
+  const retryAfterHeader = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+  const retryAfterSecondsFallback =
+    Number.isFinite(retryAfterHeader) && retryAfterHeader > 0 ? retryAfterHeader : undefined;
+
   const data = (await res.json().catch(() => null)) as (T & { ok?: boolean }) | ApiErrorResponse | null;
   if (!res.ok || !data || ("ok" in data && data.ok === false)) {
     const errPayload: ApiErrorResponse =
       data && "code" in data && "message" in data
-        ? (data as ApiErrorResponse)
+        ? {
+            ...(data as ApiErrorResponse),
+            ...(typeof (data as ApiErrorResponse).retryAfterSeconds !== "number" &&
+            retryAfterSecondsFallback !== undefined
+              ? { retryAfterSeconds: retryAfterSecondsFallback }
+              : {}),
+          }
         : res.status === 502 || res.status === 503
           ? {
               ok: false,
@@ -158,7 +173,12 @@ export async function inspectUrlStream(
   url: string,
   options: {
     signal?: AbortSignal;
-    onStage?: (stage: ProcessingState, label: string, providerId?: ProviderId) => void;
+    onStage?: (
+      stage: ProcessingState,
+      label: string,
+      providerId?: ProviderId,
+      eta?: InspectionEtaEstimate
+    ) => void;
   } = {}
 ): Promise<{ response: InspectUrlResponse; requestDurationMs: number }> {
   const startedAt = performance.now();
@@ -174,6 +194,9 @@ export async function inspectUrlStream(
 
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (!res.ok || !contentType.includes("text/event-stream") || !res.body) {
+    const retryAfterHeader = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+    const retryAfterSecondsFallback =
+      Number.isFinite(retryAfterHeader) && retryAfterHeader > 0 ? retryAfterHeader : undefined;
     const data = (await res.json().catch(() => null)) as
       | (InspectUrlResponse & { ok?: boolean })
       | ApiErrorResponse
@@ -188,7 +211,13 @@ export async function inspectUrlStream(
 
     const errPayload: ApiErrorResponse =
       data && "code" in data && "message" in data
-        ? (data as ApiErrorResponse)
+        ? {
+            ...(data as ApiErrorResponse),
+            ...(typeof (data as ApiErrorResponse).retryAfterSeconds !== "number" &&
+            retryAfterSecondsFallback !== undefined
+              ? { retryAfterSeconds: retryAfterSecondsFallback }
+              : {}),
+          }
         : res.status === 502 || res.status === 503
           ? {
               ok: false,
@@ -252,7 +281,7 @@ export async function inspectUrlStream(
       }
 
       if (event.type === "stage") {
-        options.onStage?.(event.stage, event.label, event.providerId);
+        options.onStage?.(event.stage, event.label, event.providerId, event.eta);
       } else if (event.type === "error") {
         throw new ApiClientError(event.error, event.status || 502);
       } else if (event.type === "complete") {

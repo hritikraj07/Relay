@@ -34,12 +34,12 @@ function makeSseResponse(frames: string[], delayBetweenMs = 0): Response {
   });
 }
 
-function buildInspectSuccessData(id: string, title: string) {
+function buildInspectSuccessData(id: string, title: string, workerDurationMs = 4200) {
   return {
     ok: true,
     success: true,
     cached: false,
-    timings: { workerDurationMs: 42, extractionMs: 38, cached: false },
+    timings: { workerDurationMs, extractionMs: workerDurationMs - 100, cached: false },
     capability: {
       id: "youtube",
       name: "YouTube",
@@ -117,13 +117,13 @@ function buildInspectSuccessData(id: string, title: string) {
   };
 }
 
-async function flush() {
+async function flush(ms = 20) {
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, ms));
   });
 }
 
-describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry, and themes", () => {
+describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, cancellation, and themes", () => {
   let container: HTMLDivElement;
   let root: Root;
   const originalFetch = globalThis.fetch;
@@ -202,17 +202,50 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
     }) as unknown as typeof fetch;
   }
 
-  it("autofocuses URL input on mount, handles paste + Enter-to-inspect, shows SSE progress & elapsed timer, and toggles theme", async () => {
-    mockBaseFetch(async () =>
-      makeSseResponse(
+  it("autofocuses URL input on mount, shows indeterminate fallback then real ETA (no elapsed time), shows completion state, and toggles theme", async () => {
+    let releaseStream!: () => void;
+    const streamGate = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+
+    mockBaseFetch(async () => {
+      await streamGate;
+      return makeSseResponse(
         [
-          `data: ${JSON.stringify({ type: "stage", stage: "detecting_platform", label: "Detecting media provider", elapsedMs: 5 })}`,
-          `data: ${JSON.stringify({ type: "stage", stage: "fetching_metadata", label: "Resolving media metadata", elapsedMs: 45 })}`,
-          `data: ${JSON.stringify({ type: "complete", data: buildInspectSuccessData("jNQXAC9IVRw", "Me at the zoo") })}`,
+          `data: ${JSON.stringify({
+            type: "stage",
+            stage: "detecting_platform",
+            label: "Detecting provider",
+            providerId: "youtube",
+            elapsedMs: 10,
+            eta: {
+              estimatedTotalMs: 8000,
+              estimatedRemainingMs: 7990,
+              source: "history",
+              sampleCount: 4,
+            },
+          })}`,
+          `data: ${JSON.stringify({
+            type: "stage",
+            stage: "fetching_metadata",
+            label: "Inspecting media metadata",
+            providerId: "youtube",
+            elapsedMs: 60,
+            eta: {
+              estimatedTotalMs: 8000,
+              estimatedRemainingMs: 7940,
+              source: "history",
+              sampleCount: 4,
+            },
+          })}`,
+          `data: ${JSON.stringify({
+            type: "complete",
+            data: buildInspectSuccessData("jNQXAC9IVRw", "Me at the zoo"),
+          })}`,
         ],
-        60
-      )
-    );
+        40
+      );
+    });
 
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -246,22 +279,43 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
     expect(input.value).toBe("https://www.youtube.com/watch?v=jNQXAC9IVRw");
     expect(container.querySelector('[aria-label="Inspection progress"]')).toBeNull();
 
-    // 3. Submit triggers real progress panel with stage & elapsed time, then removes it on completion
+    // 3. Submit starts with indeterminate fallback "Estimating remaining time...", then transitions to real ETA
     const form = input.closest("form") as HTMLFormElement;
     await act(async () => {
       form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
-    await flush();
+    await flush(15);
 
-    const progressPanel = container.querySelector('[aria-label="Inspection progress"]');
-    expect(progressPanel).not.toBeNull();
-    expect(progressPanel?.textContent).toMatch(/s/);
+    const progressPanelInitial = container.querySelector('[aria-label="Inspection progress"]');
+    expect(progressPanelInitial).not.toBeNull();
+    expect(progressPanelInitial?.textContent).toContain("Estimating remaining time...");
+    expect(progressPanelInitial?.textContent).not.toMatch(/\d+\.\ds/);
 
-    // Wait for stream completion
+    // Duplicate double-submit of same active URL must not restart a second fetch call
+    const inspectCallsBefore = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (c) => String(c[0]) === "/api/inspect/stream"
+    ).length;
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 260));
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
+    const inspectCallsAfter = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (c) => String(c[0]) === "/api/inspect/stream"
+    ).length;
+    expect(inspectCallsAfter).toBe(inspectCallsBefore);
 
+    // Release SSE stream and wait for first SSE stage event with real history ETA
+    releaseStream();
+    await flush(60);
+    const etaNode = container.querySelector('[data-testid="inspection-eta-text"]');
+    expect(etaNode?.textContent).toContain("Estimated time remaining:");
+
+    // Wait for stream completion: media loads & "Inspection complete" shows cleanly
+    await flush(160);
+    expect(container.textContent).toContain("Me at the zoo");
+    expect(container.textContent).toContain("Inspection complete");
+
+    // Completion banner clears after 1.5s while preserving media results
+    await flush(1600);
     expect(container.querySelector('[aria-label="Inspection progress"]')).toBeNull();
     expect(container.textContent).toContain("Me at the zoo");
 
@@ -278,17 +332,29 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
     expect(document.documentElement.classList.contains("dark")).toBe(false);
   });
 
-  it("supports cancellation, retry after failure, and cancels stale requests when consecutive URLs are submitted", async () => {
+  it("handles queued message, YouTube 429 cooldown with disabled Retry button and preserved URL, cancellation, and switching URLs", async () => {
     let callCount = 0;
     mockBaseFetch(async (_u, init) => {
       callCount += 1;
       const body = JSON.parse(String(init?.body || "{}"));
 
-      // Call 1: slow stream so we can test Cancel
+      // Call 1: slow queued stream so we test queue message + Cancel
       if (callCount === 1) {
         return new Response(
           new ReadableStream({
             start(controller) {
+              const encoder = new TextEncoder();
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: "stage",
+                    stage: "queued",
+                    label: "Waiting for YouTube availability...",
+                    providerId: "youtube",
+                    elapsedMs: 12,
+                  })}\n\n`
+                )
+              );
               init?.signal?.addEventListener("abort", () => {
                 try {
                   controller.close();
@@ -302,29 +368,33 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
         );
       }
 
-      // Call 2: fails with EXTRACTION_FAILED
+      // Call 2: fails with YouTube 429 RATE_LIMITED (2s cooldown for fast test)
       if (callCount === 2) {
         return makeSseResponse([
           `data: ${JSON.stringify({
             type: "error",
-            status: 502,
+            status: 429,
             error: {
               ok: false,
-              code: "EXTRACTION_FAILED",
-              message: "Temporary extraction error.",
+              code: "RATE_LIMITED",
+              message:
+                "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again.",
               stage: "ytdlp_inspect_error",
-              diagnosticDetail: "yt-dlp exit 1: simulated error",
+              retryAfterSeconds: 2,
+              retryAt: new Date(Date.now() + 2000).toISOString(),
+              diagnosticDetail:
+                "yt-dlp exit 1: ERROR: [youtube] 6ySoSwzF-7o: Sign in to confirm you're not a bot.",
             },
           })}`,
         ]);
       }
 
-      // Call 3: retry succeeds
-      if (body.url.includes("RETRY123456")) {
+      // Call 3: switching to SoundCloud / other URL while YouTube cooldown is active succeeds immediately
+      if (body.url.includes("soundcloud.com")) {
         return makeSseResponse([
           `data: ${JSON.stringify({
             type: "complete",
-            data: buildInspectSuccessData("RETRY123456", "Recovered After Retry"),
+            data: buildInspectSuccessData("SC_TRACK", "Other Provider Still Works"),
           })}`,
         ]);
       }
@@ -369,14 +439,15 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
       input.dispatchEvent(new Event("input", { bubbles: true }));
     };
 
-    // 1. Start and cancel
+    // 1. Start queued inspection, verify queue stage text, then Cancel
     await act(async () => {
       setReactInput("https://www.youtube.com/watch?v=CANCEL12345");
     });
     await act(async () => {
       form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
-    await flush();
+    await flush(30);
+    expect(container.textContent).toContain("Waiting for YouTube availability...");
 
     const cancelBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Cancel"
@@ -387,27 +458,47 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
     });
     expect(container.querySelector('[aria-label="Inspection progress"]')).toBeNull();
 
-    // 2. Fail then Retry
+    // 2. YouTube 429 RATE_LIMITED: preserves URL, disables Retry with countdown, re-enables after cooldown
+    const ytRateUrl = "https://www.youtube.com/watch?v=6ySoSwzF-7o";
     await act(async () => {
-      setReactInput("https://www.youtube.com/watch?v=RETRY123456");
+      setReactInput(ytRateUrl);
     });
     await act(async () => {
       form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
-    await flush();
-    expect(container.textContent).toContain("Media extraction failed");
+    await flush(30);
 
-    const retryBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Retry"
+    expect(container.textContent).toContain("Temporary provider issue");
+    expect(container.textContent).toContain(
+      "YouTube is temporarily limiting automated requests from the extraction server. Please wait before trying again."
     );
-    expect(retryBtn).toBeTruthy();
-    await act(async () => {
-      retryBtn!.click();
-    });
-    await flush();
-    expect(container.textContent).toContain("Recovered After Retry");
+    expect(input.value).toBe(ytRateUrl);
 
-    // 3. Consecutive URLs: first slow request is superseded by second fast request
+    const cooldownRetryBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Retry in ")
+    ) as HTMLButtonElement | undefined;
+    expect(cooldownRetryBtn).toBeTruthy();
+    expect(cooldownRetryBtn?.disabled).toBe(true);
+
+    // Wait for 2s cooldown to expire and verify Retry unlocks cleanly
+    await flush(2200);
+    const unlockedRetryBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Retry"
+    ) as HTMLButtonElement | undefined;
+    expect(unlockedRetryBtn).toBeTruthy();
+    expect(unlockedRetryBtn?.disabled).toBe(false);
+
+    // 3. Other providers remain usable during / after cooldown
+    await act(async () => {
+      setReactInput("https://soundcloud.com/forss/flickermood");
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush(30);
+    expect(container.textContent).toContain("Other Provider Still Works");
+
+    // 4. Switching URLs mid-inspection cancels stale request
     await act(async () => {
       setReactInput("https://www.youtube.com/watch?v=FIRST111111");
     });
@@ -420,9 +511,7 @@ describe("Frontend UX: autofocus, paste, real progress bar, cancellation, retry,
     await act(async () => {
       form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 200));
-    });
+    await flush(220);
     expect(container.textContent).toContain("Latest Second Video");
     expect(container.textContent).not.toContain("Stale First Video");
   });

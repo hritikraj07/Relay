@@ -133,7 +133,7 @@ function getRecoveryHint(code?: string): string | null {
     case "UNKNOWN_PLATFORM":
     case "UNSUPPORTED_PLATFORM":
     case "UNSUPPORTED_URL_FORMAT":
-      return "Check View supported capabilities below, or paste a direct .mp4, .webm, or audio file link.";
+      return "Check supported providers or paste a direct .mp4, .webm, or audio file link.";
     case "WORKER_AUTH_ERROR":
     case "UNAUTHORIZED":
       return "Verify WORKER_AUTH_TOKEN matches between Vercel and the Render worker.";
@@ -581,29 +581,17 @@ export function HomePage() {
           errorMessage={errorInfo?.message ?? null}
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
-          <span>
-            Supports YouTube, Vimeo, SoundCloud, Reddit, public Facebook videos &amp; Reels, Internet Archive, and direct media URLs.
-          </span>
-          <div className="flex flex-wrap items-center gap-3">
-            {instagramAuth?.connected && instagramAuth.account ? (
-              <button
-                type="button"
-                onClick={() => setIgMediaOpen(true)}
-                className="font-medium text-[var(--foreground)] underline decoration-[var(--border)] underline-offset-4 hover:decoration-[var(--foreground)]"
-              >
-                Browse @{instagramAuth.account.username} media
-              </button>
-            ) : null}
+        {instagramAuth?.connected && instagramAuth.account ? (
+          <div className="flex flex-wrap items-center justify-end gap-3 text-xs text-[var(--muted-foreground)]">
             <button
               type="button"
-              onClick={() => setProvidersDialogOpen(true)}
+              onClick={() => setIgMediaOpen(true)}
               className="font-medium text-[var(--foreground)] underline decoration-[var(--border)] underline-offset-4 hover:decoration-[var(--foreground)]"
             >
-              View supported capabilities
+              Browse @{instagramAuth.account.username} media
             </button>
           </div>
-        </div>
+        ) : null}
       </section>
 
       {errorInfo ? (

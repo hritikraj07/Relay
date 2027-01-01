@@ -531,14 +531,52 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
     expect(container.textContent).toContain(
       "Waiting for the cooldown does not guarantee availability"
     );
-    const actionsGroup = container.querySelector('[aria-label="Alternative actions"]');
+    const actionsGroup = container.querySelector('[aria-label="Alternative actions"]') as HTMLElement | null;
     expect(actionsGroup).toBeTruthy();
+    expect(actionsGroup?.getAttribute("role")).toBe("group");
+    expect(actionsGroup?.className).toContain("gap-3");
+    expect(actionsGroup?.className).toContain("sm:flex-wrap");
     const actionButtons = Array.from(actionsGroup?.querySelectorAll("button") ?? []);
     expect(actionButtons.map((b) => b.textContent?.trim())).toEqual([
       "Try another provider link",
       "Import owned media",
       "View supported providers",
     ]);
+    for (const btn of actionButtons) {
+      expect(btn.disabled).toBe(false);
+      expect(btn.tabIndex).toBeGreaterThanOrEqual(0);
+      expect(btn.className).toContain("sm:shrink-0");
+    }
+
+    // Verify each alternative action is independently clickable and accessible
+    await act(async () => {
+      actionButtons[0]!.click();
+    });
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe(ytRateUrl);
+
+    await act(async () => {
+      actionButtons[2]!.click();
+    });
+    expect(document.body.textContent).toContain("Provider Capability Registry");
+    const closeProvidersBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Close") || b.getAttribute("aria-label")?.toLowerCase().includes("close")
+    );
+    await act(async () => {
+      closeProvidersBtn?.click();
+    });
+
+    await act(async () => {
+      actionButtons[1]!.click();
+    });
+    expect(document.body.textContent).toContain("Import");
+    const closeImportBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Close") || b.getAttribute("aria-label")?.toLowerCase().includes("close")
+    );
+    await act(async () => {
+      closeImportBtn?.click();
+    });
+
     expect(container.textContent).toContain("Google Takeout (download your own uploads)");
     expect(input.value).toBe(ytRateUrl);
 

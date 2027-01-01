@@ -696,13 +696,13 @@ export function HomePage() {
                     <div
                       role="group"
                       aria-label="Alternative actions"
-                      className="grid grid-cols-1 gap-2.5 pt-1 sm:flex sm:flex-wrap sm:items-center sm:gap-3"
+                      className="grid grid-cols-1 gap-3 pt-1 sm:flex sm:flex-wrap sm:items-center sm:gap-3"
                     >
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        className="w-full justify-center sm:w-auto"
+                        className="h-auto w-full justify-center whitespace-normal text-center leading-snug sm:w-auto sm:shrink-0 sm:whitespace-nowrap"
                         onClick={() => {
                           const inputEl = document.getElementById("media-url-input") as HTMLInputElement | null;
                           inputEl?.focus();
@@ -715,7 +715,7 @@ export function HomePage() {
                         type="button"
                         size="sm"
                         variant="outline"
-                        className="w-full justify-center sm:w-auto"
+                        className="h-auto w-full justify-center whitespace-normal text-center leading-snug sm:w-auto sm:shrink-0 sm:whitespace-nowrap"
                         onClick={() => {
                           setImportSourceMode("owned_media");
                           setImportOpen(true);
@@ -727,7 +727,7 @@ export function HomePage() {
                         type="button"
                         size="sm"
                         variant="secondary"
-                        className="w-full justify-center sm:w-auto"
+                        className="h-auto w-full justify-center whitespace-normal text-center leading-snug sm:w-auto sm:shrink-0 sm:whitespace-nowrap"
                         onClick={() => setProvidersDialogOpen(true)}
                       >
                         View supported providers

@@ -240,89 +240,282 @@ function classifyTikTok(url: URL, host: string): PlatformClassification | null {
   };
 }
 
+const FACEBOOK_ALLOWED_HOSTS = [
+  "facebook.com",
+  "www.facebook.com",
+  "m.facebook.com",
+  "web.facebook.com",
+  "mbasic.facebook.com",
+  "fb.watch",
+];
+
+const FACEBOOK_RESERVED_ROOTS = new Set([
+  "watch",
+  "reel",
+  "reels",
+  "share",
+  "photo",
+  "photo.php",
+  "video.php",
+  "permalink.php",
+  "story.php",
+  "profile.php",
+  "home.php",
+  "groups",
+  "pages",
+  "people",
+  "events",
+  "marketplace",
+  "gaming",
+  "login",
+  "login.php",
+  "recover",
+  "help",
+  "settings",
+  "notifications",
+  "messages",
+  "friends",
+  "bookmarks",
+  "saved",
+]);
+
 function classifyFacebook(url: URL, host: string): PlatformClassification | null {
   if (host === "fb.watch") {
     const code = url.pathname.split("/").filter(Boolean)[0] || "";
+    if (!code) {
+      return {
+        platform: "facebook",
+        urlCategory: "profile",
+        mediaKindHint: "unknown",
+        identifiers: { facebookKind: "unsupported" },
+        canonicalUrl: url.toString(),
+        needsRedirectResolution: false,
+      };
+    }
     return {
       platform: "facebook",
       urlCategory: "short",
       mediaKindHint: "video",
-      identifiers: code ? { shortCode: code } : {},
+      identifiers: { shortCode: code, facebookKind: "share" },
       canonicalUrl: url.toString(),
       needsRedirectResolution: true,
-      allowedRedirectHosts: [
-        "facebook.com",
-        "www.facebook.com",
-        "m.facebook.com",
-        "web.facebook.com",
-        "fb.watch",
-      ],
+      allowedRedirectHosts: FACEBOOK_ALLOWED_HOSTS,
     };
   }
 
-  const fbHosts = new Set(["facebook.com", "m.facebook.com", "web.facebook.com"]);
+  const fbHosts = new Set(["facebook.com", "m.facebook.com", "web.facebook.com", "mbasic.facebook.com"]);
   if (!fbHosts.has(host)) return null;
 
-  const shareMatch = url.pathname.match(/^\/share\/(v|r|p)\/([a-zA-Z0-9_-]+)/i);
-  if (shareMatch) {
+  const pathname = url.pathname;
+  const lowerPath = pathname.toLowerCase();
+  const segments = pathname.split("/").filter(Boolean);
+
+  // 1. Facebook homepage / feed root
+  if (segments.length === 0 || lowerPath === "/home.php") {
+    return {
+      platform: "facebook",
+      urlCategory: "profile",
+      mediaKindHint: "unknown",
+      identifiers: { facebookKind: "homepage" },
+      canonicalUrl: "https://www.facebook.com/",
+      needsRedirectResolution: false,
+    };
+  }
+
+  // 2. Share URLs: /share/v/<token>, /share/r/<token>, /share/p/<token>, /share/<token>
+  const typedShareMatch = pathname.match(/^\/share\/(v|r|p)\/([a-zA-Z0-9_-]{4,})/i);
+  if (typedShareMatch) {
+    const shareType = typedShareMatch[1].toLowerCase();
     return {
       platform: "facebook",
       urlCategory: "share",
-      mediaKindHint: "video",
-      identifiers: { shareType: shareMatch[1], shareToken: shareMatch[2] },
+      mediaKindHint: shareType === "p" ? "unknown" : "video",
+      identifiers: {
+        shareType,
+        shareToken: typedShareMatch[2],
+        facebookKind: "share",
+      },
       canonicalUrl: url.toString(),
       needsRedirectResolution: true,
-      allowedRedirectHosts: [
-        "facebook.com",
-        "www.facebook.com",
-        "m.facebook.com",
-        "web.facebook.com",
-        "fb.watch",
-      ],
+      allowedRedirectHosts: FACEBOOK_ALLOWED_HOSTS,
     };
   }
 
-  const reelMatch = url.pathname.match(/^\/reel\/(\d+)/);
+  const genericShareMatch = pathname.match(/^\/share\/([a-zA-Z0-9_-]{5,})/i);
+  if (genericShareMatch && !["v", "r", "p"].includes(genericShareMatch[1].toLowerCase())) {
+    return {
+      platform: "facebook",
+      urlCategory: "share",
+      mediaKindHint: "unknown",
+      identifiers: { shareToken: genericShareMatch[1], facebookKind: "share" },
+      canonicalUrl: url.toString(),
+      needsRedirectResolution: true,
+      allowedRedirectHosts: FACEBOOK_ALLOWED_HOSTS,
+    };
+  }
+
+  // 3. Facebook Reels: /reel/<id>, /reels/<id>
+  const reelMatch = pathname.match(/^\/reels?\/(\d{5,})/i);
   if (reelMatch) {
     return {
       platform: "facebook",
       urlCategory: "canonical",
       mediaKindHint: "video",
-      identifiers: { reelId: reelMatch[1] },
+      identifiers: { reelId: reelMatch[1], facebookKind: "reel" },
       canonicalUrl: `https://www.facebook.com/reel/${reelMatch[1]}`,
       needsRedirectResolution: false,
     };
   }
 
+  // 4. Watch & video.php URLs: /watch/?v=<id>, /watch/live/?v=<id>, /video.php?v=<id>
   const watchV = url.searchParams.get("v");
-  if (url.pathname.startsWith("/watch") && watchV) {
+  if (
+    (lowerPath === "/watch" || lowerPath.startsWith("/watch/") || lowerPath === "/video.php" || lowerPath === "/video/video.php") &&
+    watchV &&
+    /^\d{5,}$/.test(watchV)
+  ) {
     return {
       platform: "facebook",
       urlCategory: "canonical",
       mediaKindHint: "video",
-      identifiers: { videoId: watchV },
+      identifiers: { videoId: watchV, facebookKind: "video" },
       canonicalUrl: `https://www.facebook.com/watch/?v=${encodeURIComponent(watchV)}`,
       needsRedirectResolution: false,
     };
   }
 
-  const videosMatch = url.pathname.match(/\/videos\/(\d+)/);
+  if (lowerPath === "/watch" || lowerPath === "/watch/" || lowerPath === "/reels" || lowerPath === "/reels/") {
+    return {
+      platform: "facebook",
+      urlCategory: "profile",
+      mediaKindHint: "unknown",
+      identifiers: { facebookKind: "homepage" },
+      canonicalUrl: `https://www.facebook.com${lowerPath.startsWith("/reels") ? "/reels/" : "/watch/"}`,
+      needsRedirectResolution: false,
+    };
+  }
+
+  // 5. Public video URLs: /*/videos/<id>, /*/videos/<slug>/<id>, /*/videos/vb.<owner>/<id>, /videos/<id>
+  const videosMatch = pathname.match(/\/videos\/(?:vb\.[^/]+\/|[^/]+\/)?(\d{5,})(?:\/|$)/i);
   if (videosMatch) {
     return {
       platform: "facebook",
-      urlCategory: host === "m.facebook.com" ? "redirect" : "canonical",
+      urlCategory: host === "m.facebook.com" || host === "mbasic.facebook.com" ? "redirect" : "canonical",
       mediaKindHint: "video",
-      identifiers: { videoId: videosMatch[1] },
+      identifiers: { videoId: videosMatch[1], facebookKind: "video" },
       canonicalUrl: `https://www.facebook.com/watch/?v=${videosMatch[1]}`,
       needsRedirectResolution: false,
     };
   }
 
+  // 6. Image-only Facebook posts: /photo, /photo.php, /*/photos/*
+  if (
+    lowerPath === "/photo" ||
+    lowerPath === "/photo/" ||
+    lowerPath === "/photo.php" ||
+    /\/photos\//i.test(pathname)
+  ) {
+    const fbid = url.searchParams.get("fbid") || "";
+    return {
+      platform: "facebook",
+      urlCategory: "story",
+      mediaKindHint: "image",
+      identifiers: { ...(fbid ? { photoId: fbid } : {}), facebookKind: "image_post" },
+      canonicalUrl: url.toString(),
+      needsRedirectResolution: false,
+    };
+  }
+
+  // 7. Permalink / post URLs (may contain public video, text-only, or images):
+  //    /permalink.php?story_fbid=...&id=... | /story.php?story_fbid=...&id=...
+  if (lowerPath === "/permalink.php" || lowerPath === "/story.php") {
+    const storyFbid = url.searchParams.get("story_fbid");
+    const pageId = url.searchParams.get("id");
+    if (storyFbid) {
+      const canonical = new URL(`https://www.facebook.com${lowerPath}`);
+      canonical.searchParams.set("story_fbid", storyFbid);
+      if (pageId) canonical.searchParams.set("id", pageId);
+      return {
+        platform: "facebook",
+        urlCategory: "canonical",
+        mediaKindHint: "unknown",
+        identifiers: {
+          postId: storyFbid,
+          ...(pageId ? { ownerId: pageId } : {}),
+          facebookKind: "post",
+        },
+        canonicalUrl: canonical.toString(),
+        needsRedirectResolution: false,
+      };
+    }
+    return {
+      platform: "facebook",
+      urlCategory: "profile",
+      mediaKindHint: "unknown",
+      identifiers: { facebookKind: "unsupported" },
+      canonicalUrl: url.toString(),
+      needsRedirectResolution: false,
+    };
+  }
+
+  //    /<user>/posts/<postId> | /groups/<group>/posts/<postId> | /groups/<group>/permalink/<postId>
+  const groupPostMatch = pathname.match(/^\/groups\/([^/]+)\/(?:posts|permalink)\/([^/]+)/i);
+  if (groupPostMatch) {
+    return {
+      platform: "facebook",
+      urlCategory: host === "m.facebook.com" || host === "mbasic.facebook.com" ? "redirect" : "canonical",
+      mediaKindHint: "unknown",
+      identifiers: {
+        groupId: groupPostMatch[1],
+        postId: groupPostMatch[2],
+        facebookKind: "post",
+      },
+      canonicalUrl: `https://www.facebook.com/groups/${groupPostMatch[1]}/posts/${groupPostMatch[2]}/`,
+      needsRedirectResolution: false,
+    };
+  }
+
+  const userPostMatch = pathname.match(/^\/([^/]+)\/posts\/([^/]+)/i);
+  if (userPostMatch && !FACEBOOK_RESERVED_ROOTS.has(userPostMatch[1].toLowerCase())) {
+    return {
+      platform: "facebook",
+      urlCategory: host === "m.facebook.com" || host === "mbasic.facebook.com" ? "redirect" : "canonical",
+      mediaKindHint: "unknown",
+      identifiers: {
+        username: userPostMatch[1],
+        postId: userPostMatch[2],
+        facebookKind: "post",
+      },
+      canonicalUrl: `https://www.facebook.com/${userPostMatch[1]}/posts/${userPostMatch[2]}`,
+      needsRedirectResolution: false,
+    };
+  }
+
+  // 8. Profiles and pages: /profile.php?id=..., /pages/..., /people/..., /groups/<id>, /<pageSlug>
+  const rootSegment = segments[0].toLowerCase();
+  if (
+    lowerPath === "/profile.php" ||
+    rootSegment === "pages" ||
+    rootSegment === "people" ||
+    (rootSegment === "groups" && segments.length <= 2) ||
+    !FACEBOOK_RESERVED_ROOTS.has(rootSegment)
+  ) {
+    return {
+      platform: "facebook",
+      urlCategory: "profile",
+      mediaKindHint: "unknown",
+      identifiers: { facebookKind: "profile_or_page" },
+      canonicalUrl: url.toString(),
+      needsRedirectResolution: false,
+    };
+  }
+
+  // 9. Other non-media Facebook sections (/events, /marketplace, /help, malformed /watch, etc.)
   return {
     platform: "facebook",
     urlCategory: "profile",
     mediaKindHint: "unknown",
-    identifiers: {},
+    identifiers: { facebookKind: "unsupported" },
     canonicalUrl: url.toString(),
     needsRedirectResolution: false,
   };

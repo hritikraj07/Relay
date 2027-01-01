@@ -59,16 +59,20 @@ export function getProcessingStateLabel(state: ProcessingState): string {
       return "Idle";
     case "validating_url":
       return "Validating URL";
+    case "connecting_worker":
+      return "Connecting to extraction worker";
     case "detecting_platform":
-      return "Detecting platform";
+      return "Detecting media provider";
     case "identifying_source":
       return "Recognizing URL format";
     case "resolving_shared_link":
       return "Resolving shared link";
     case "fetching_metadata":
-      return "Retrieving metadata";
+      return "Resolving media metadata";
+    case "retrying_fallback":
+      return "Retrying extraction with alternate client";
     case "loading_formats":
-      return "Checking available formats";
+      return "Discovering available formats";
     case "queued":
       return "Queued";
     case "preparing_media":

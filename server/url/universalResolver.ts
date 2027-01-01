@@ -8,6 +8,7 @@ import { resolveHttpRedirects } from "./redirectResolver.js";
 export interface ResolveUniversalUrlOptions {
   signal?: AbortSignal;
   skipRemoteRedirectResolution?: boolean;
+  onStage?: (stage: "detecting_platform" | "resolving_shared_link", detail?: string) => void;
 }
 
 /**
@@ -24,6 +25,7 @@ export async function resolveUniversalUrl(
 ): Promise<ResolvedMediaReference> {
   const { originalUrl, normalizedUrl, parsed } = await normalizeUserUrl(rawInput);
 
+  options.onStage?.("detecting_platform");
   const initialMatch = detectPlatformAndUrlPattern(parsed);
   let finalParsed = parsed;
   let finalMatch = initialMatch;
@@ -31,6 +33,7 @@ export async function resolveUniversalUrl(
   let redirectHops: Array<{ url: string; status: number }> = [];
 
   if (initialMatch.needsRedirectResolution && !options.skipRemoteRedirectResolution) {
+    options.onStage?.("resolving_shared_link");
     try {
       const resolved = await resolveHttpRedirects(normalizedUrl, {
         allowedHosts: initialMatch.allowedRedirectHosts,
@@ -44,11 +47,11 @@ export async function resolveUniversalUrl(
       if (isAppError(err) && (err.code === "UNSAFE_REDIRECT" || err.code === "REDIRECT_LOOP")) {
         throw err;
       }
-      // For Instagram share or short links, a login-gate redirect or remote block
+      // For Instagram/Facebook share or short links, a login-gate redirect or remote block
       // should still preserve platform recognition & canonical extraction when available
-      // and let instagramProvider classify the exact capability state.
+      // and let the provider classify the exact capability state.
       if (
-        initialMatch.platform === "instagram" &&
+        (initialMatch.platform === "instagram" || initialMatch.platform === "facebook") &&
         isAppError(err) &&
         (err.code === "AUTHENTICATION_REQUIRED" ||
           err.code === "REDIRECT_FAILED" ||

@@ -23,7 +23,9 @@ import {
 import { importExportedMediaFile } from "../services/exportImport.js";
 import { instagramAuth } from "../services/instagramAuth.js";
 import { jobStore } from "../services/jobStore.js";
-import { AppError } from "../utils/errors.js";
+import { AppError, isAppError } from "../utils/errors.js";
+import { ZodError } from "zod";
+import type { ApiErrorResponse, InspectionStreamEvent } from "../../shared/types.js";
 
 const inspectSchema = z.object({
   url: z.string().trim().min(1, "Please enter a media URL.").max(2048),
@@ -101,6 +103,7 @@ apiRouter.post("/providers/:id/test", async (req, res, next) => {
 });
 
 apiRouter.post("/inspect", inspectRateLimiter, async (req, res, next) => {
+  const startedAt = Date.now();
   try {
     const body = inspectSchema.parse(req.body);
     const controller = new AbortController();
@@ -115,6 +118,8 @@ apiRouter.post("/inspect", inspectRateLimiter, async (req, res, next) => {
     const normalized = result.media
       ? buildNormalizedInspection(result.media, result.resolution.canonicalUrl)
       : undefined;
+    const workerDurationMs = Date.now() - startedAt;
+    res.setHeader("x-worker-duration-ms", String(workerDurationMs));
     res.json({
       ok: true,
       success: true,
@@ -125,9 +130,149 @@ apiRouter.post("/inspect", inspectRateLimiter, async (req, res, next) => {
       capabilityStatus: result.capabilityStatus,
       instagramState: result.instagramState,
       cached: result.cached,
+      timings: {
+        workerDurationMs,
+        extractionMs: result.extractionMs,
+        cached: result.cached,
+      },
     });
   } catch (err) {
     next(err);
+  }
+});
+
+apiRouter.post("/inspect/stream", inspectRateLimiter, async (req, res) => {
+  const startedAt = Date.now();
+  const requestId = req.header("x-request-id") || undefined;
+
+  let body: { url: string };
+  try {
+    body = inspectSchema.parse(req.body);
+  } catch (err) {
+    const msg =
+      err instanceof ZodError
+        ? err.errors[0]?.message || "Please enter a valid media URL."
+        : "Invalid request parameters.";
+    res.status(400).json({
+      ok: false,
+      code: "INVALID_URL",
+      message: msg,
+      requestId,
+      stage: "validating_url",
+    } satisfies ApiErrorResponse);
+    return;
+  }
+
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  const controller = new AbortController();
+  let closed = false;
+  req.on("close", () => {
+    if (!res.writableEnded) {
+      closed = true;
+      controller.abort();
+    }
+  });
+
+  const emit = (event: InspectionStreamEvent) => {
+    if (closed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+
+  const heartbeat = setInterval(() => {
+    if (!closed && !res.writableEnded) {
+      res.write(": ping\n\n");
+    }
+  }, 10000);
+
+  try {
+    const result = await inspectMediaUrl(body.url, {
+      signal: controller.signal,
+      onStage: (stage, label, providerId) => {
+        emit({
+          type: "stage",
+          stage,
+          label: label || stage,
+          providerId,
+          elapsedMs: Date.now() - startedAt,
+        });
+      },
+    });
+
+    if (result.media) {
+      jobStore.saveMediaMetadata(result.media);
+    }
+    const normalized = result.media
+      ? buildNormalizedInspection(result.media, result.resolution.canonicalUrl)
+      : undefined;
+    const workerDurationMs = Date.now() - startedAt;
+
+    emit({
+      type: "complete",
+      data: {
+        ok: true,
+        success: true,
+        media: result.media,
+        normalized,
+        capability: result.capability,
+        resolution: result.resolution,
+        capabilityStatus: result.capabilityStatus,
+        instagramState: result.instagramState,
+        cached: result.cached,
+        timings: {
+          workerDurationMs,
+          extractionMs: result.extractionMs,
+          cached: result.cached,
+        },
+      },
+    });
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      const workerDurationMs = Date.now() - startedAt;
+      if (isAppError(err)) {
+        emit({
+          type: "error",
+          status: err.statusCode,
+          error: {
+            ok: false,
+            code: err.code,
+            message: err.message,
+            requestId,
+            ...(err.stage ? { stage: err.stage } : {}),
+            ...(err.diagnosticDetail ? { diagnosticDetail: err.diagnosticDetail } : {}),
+            timings: { workerDurationMs },
+            provider: err.provider,
+            officialRoute: err.provider?.officialRoute,
+            instagramState: err.instagramState,
+            instagramAuth: err.instagramAuth,
+            resolution: err.resolution,
+            capabilityStatus: err.capabilityStatus,
+          },
+        });
+      } else {
+        emit({
+          type: "error",
+          status: 500,
+          error: {
+            ok: false,
+            code: "EXTRACTION_FAILED",
+            message: "An unexpected server error occurred while inspecting this URL.",
+            requestId,
+            stage: "worker_inspect_stream",
+            timings: { workerDurationMs },
+          },
+        });
+      }
+    }
+  } finally {
+    clearInterval(heartbeat);
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 });
 

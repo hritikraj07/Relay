@@ -278,6 +278,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // Non-blocking worker warmup so cold Render instances begin waking while the user pastes a URL.
+    fetch("/api/health", { method: "GET" }).catch(() => {});
     void refreshJobs();
     void refreshInstagramAuth();
     fetchProviders()

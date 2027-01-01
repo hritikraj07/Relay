@@ -548,7 +548,7 @@ export async function inspectWithYtDlp(
   capability: ProviderCapability,
   signal?: AbortSignal
 ): Promise<YtDlpInfoJson> {
-  const totalBudgetMs = config.metadataTimeoutMs;
+  const totalBudgetMs = Math.min(config.metadataTimeoutMs, 35_000);
   const startedAt = Date.now();
   const baseArgs = [
     "--dump-single-json",
@@ -561,17 +561,13 @@ export async function inspectWithYtDlp(
     "10",
   ];
 
-  const primaryArgs = [
-    ...baseArgs,
-    "--remote-components",
-    "ejs:github",
-    "--",
-    url,
-  ];
+  // Use bundled yt-dlp-ejs first (avoids ~6s GitHub network check on every request);
+  // fall back to --remote-components ejs:github + alternate player clients only if needed.
+  const primaryArgs = [...baseArgs, "--", url];
 
   const primaryTimeoutMs =
     capability.id === "youtube"
-      ? Math.max(10_000, Math.min(24_000, Math.floor(totalBudgetMs * 0.6)))
+      ? Math.max(10_000, Math.min(20_000, Math.floor(totalBudgetMs * 0.6)))
       : totalBudgetMs;
 
   let parsed: YtDlpInfoJson | null = null;
@@ -613,6 +609,8 @@ export async function inspectWithYtDlp(
 
     const fallbackArgs = [
       ...baseArgs,
+      "--remote-components",
+      "ejs:github",
       "--extractor-args",
       "youtube:player_client=android_vr,tv_simply,default",
       "--",

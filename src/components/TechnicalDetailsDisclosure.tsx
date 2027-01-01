@@ -3,9 +3,15 @@ import type { InspectionPipelineStage, RetrievalMethodAttempt } from "@shared/ty
 import { Badge } from "@/components/ui/badge";
 
 interface TechnicalDetailsDisclosureProps {
+  providerName?: string | null;
+  canonicalUrl?: string | null;
+  httpStatus?: number | null;
   errorCode?: string | null;
   stage?: string | null;
   diagnosticDetail?: string | null;
+  requestDurationMs?: number | null;
+  workerDurationMs?: number | null;
+  cached?: boolean | null;
   stages?: InspectionPipelineStage[];
   authRequiredFor?: string | null;
   attemptedMethods?: RetrievalMethodAttempt[];
@@ -52,9 +58,15 @@ export function filterValidMethodAttempts(
 }
 
 export function TechnicalDetailsDisclosure({
+  providerName,
+  canonicalUrl,
+  httpStatus,
   errorCode,
   stage,
   diagnosticDetail,
+  requestDurationMs,
+  workerDurationMs,
+  cached,
   stages,
   authRequiredFor,
   attemptedMethods,
@@ -63,9 +75,14 @@ export function TechnicalDetailsDisclosure({
   const validMethods = filterValidMethodAttempts(attemptedMethods);
   const validStages = Array.isArray(stages) ? stages : [];
   const hasContent =
+    Boolean(providerName?.trim()) ||
+    Boolean(canonicalUrl?.trim()) ||
+    Boolean(httpStatus) ||
     Boolean(errorCode) ||
     Boolean(stage?.trim()) ||
     Boolean(diagnosticDetail?.trim()) ||
+    typeof requestDurationMs === "number" ||
+    typeof workerDurationMs === "number" ||
     validStages.length > 0 ||
     Boolean(authRequiredFor?.trim()) ||
     validMethods.length > 0;
@@ -94,15 +111,46 @@ export function TechnicalDetailsDisclosure({
             </div>
           ) : null}
 
-          {errorCode ? (
-            <p className="font-mono-data text-[var(--muted-foreground)]">
-              Status code: <span className="text-[var(--foreground)]">{errorCode}</span>
-              {stage ? (
-                <>
-                  {" "}
-                  · Stage: <span className="text-[var(--foreground)]">{stage}</span>
-                </>
-              ) : null}
+          <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 font-mono-data text-[var(--muted-foreground)] sm:grid-cols-2">
+            {providerName ? (
+              <div>
+                Provider: <span className="text-[var(--foreground)]">{providerName}</span>
+              </div>
+            ) : null}
+            {typeof httpStatus === "number" ? (
+              <div>
+                HTTP status: <span className="text-[var(--foreground)]">{httpStatus}</span>
+              </div>
+            ) : null}
+            {errorCode ? (
+              <div>
+                Error code: <span className="text-[var(--foreground)]">{errorCode}</span>
+              </div>
+            ) : null}
+            {stage ? (
+              <div>
+                Stage: <span className="text-[var(--foreground)]">{stage}</span>
+              </div>
+            ) : null}
+            {typeof requestDurationMs === "number" ? (
+              <div>
+                Request duration:{" "}
+                <span className="text-[var(--foreground)]">{requestDurationMs} ms</span>
+              </div>
+            ) : null}
+            {typeof workerDurationMs === "number" ? (
+              <div>
+                Worker duration:{" "}
+                <span className="text-[var(--foreground)]">
+                  {workerDurationMs} ms{cached ? " (cached)" : ""}
+                </span>
+              </div>
+            ) : null}
+          </dl>
+
+          {canonicalUrl?.trim() ? (
+            <p className="break-all font-mono-data text-[var(--muted-foreground)]">
+              Canonical URL: <span className="text-[var(--foreground)]">{canonicalUrl}</span>
             </p>
           ) : null}
 

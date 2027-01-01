@@ -204,7 +204,8 @@ async function proxyToWorker(
 
   const method = (req.method || "GET").toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
-  const isSse = /^\/api\/downloads\/[^/]+\/events(?:\?|$)/.test(reqUrl);
+  const isDownloadEventsSse = /^\/api\/downloads\/[^/]+\/events(?:\?|$)/.test(reqUrl);
+  const isInspectStream = pathOnly === "/api/inspect/stream";
 
   logger.info("Proxy request started", {
     requestId,
@@ -226,7 +227,7 @@ async function proxyToWorker(
 
   const controller = new AbortController();
   let timedOut = false;
-  const timer = !isSse
+  const timer = !isDownloadEventsSse
     ? setTimeout(() => {
         timedOut = true;
         controller.abort();
@@ -254,15 +255,18 @@ async function proxyToWorker(
     if (timer) clearTimeout(timer);
 
     const upstreamContentType = (upstream.headers.get("content-type") || "").toLowerCase();
+    const isSseStream =
+      isDownloadEventsSse || (isInspectStream && upstream.ok && upstreamContentType.includes("text/event-stream"));
     const isRedirect = upstream.status >= 300 && upstream.status < 400;
     const isBinary =
       upstreamContentType.startsWith("video/") ||
       upstreamContentType.startsWith("audio/") ||
       upstreamContentType.includes("application/octet-stream");
 
-    if (isSse || isRedirect || isBinary) {
+    if (isSseStream || isRedirect || isBinary) {
       res.statusCode = upstream.status;
       res.setHeader("x-request-id", requestId);
+      res.setHeader("x-vercel-duration-ms", String(Date.now() - startedAt));
       const wasCompressed = upstream.headers.has("content-encoding");
       upstream.headers.forEach((value, key) => {
         const lower = key.toLowerCase();
@@ -457,6 +461,7 @@ async function proxyToWorker(
 
     res.statusCode = upstream.status;
     res.setHeader("x-request-id", requestId);
+    res.setHeader("x-vercel-duration-ms", String(Date.now() - startedAt));
     upstream.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
       if (HOP_BY_HOP_HEADERS.has(lower)) return;

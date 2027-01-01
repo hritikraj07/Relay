@@ -212,8 +212,20 @@ export const directMediaProvider: MediaProvider = {
     try {
       const probe = await runSafeBinary(
         "ffprobe",
-        ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", finalUrl],
-        { timeoutMs: 12000, signal }
+        [
+          "-v",
+          "quiet",
+          "-analyzeduration",
+          "2000000",
+          "-probesize",
+          "1048576",
+          "-print_format",
+          "json",
+          "-show_format",
+          "-show_streams",
+          finalUrl,
+        ],
+        { timeoutMs: 8000, signal }
       );
       if (probe.exitCode === 0 && probe.stdout.trim()) {
         const data = JSON.parse(probe.stdout) as ProbeOutput & {

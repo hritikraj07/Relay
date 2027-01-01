@@ -469,12 +469,100 @@ describe("End-to-end provider integration and regression checks", () => {
     expect(xRes.body.capabilityStatus.downloadPermitted).toBe(false);
     expect(xRes.body.capabilityStatus.attemptedMethods[0].method).toBe("x_oembed");
 
-    const fbRes = await request(app)
+    const fbProfileRes = await request(app)
       .post("/api/inspect")
-      .send({ url: "https://www.facebook.com/reel/123456789012345/" });
-    expect(fbRes.status).toBe(403);
-    expect(fbRes.body.code).toBe("DOWNLOAD_NOT_PERMITTED");
-    expect(fbRes.body.capabilityStatus.contentTypeLabel).toBe("Facebook Reel");
+      .send({ url: "https://www.facebook.com/zuck" });
+    expect(fbProfileRes.status).toBe(400);
+    expect(fbProfileRes.body.code).toBe("UNSUPPORTED_URL_FORMAT");
+    expect(fbProfileRes.body.capabilityStatus.contentTypeLabel).toBe("Facebook Profile / Page");
+  });
+
+  it("classifies all Facebook URL categories and extracts public Facebook videos/Reels", async () => {
+    const cases = [
+      { url: "https://www.facebook.com/", facebookKind: "homepage", category: "profile" },
+      { url: "https://www.facebook.com/watch/", facebookKind: "homepage", category: "profile" },
+      { url: "https://www.facebook.com/profile.php?id=1000001234", facebookKind: "profile_or_page", category: "profile" },
+      { url: "https://www.facebook.com/Meta", facebookKind: "profile_or_page", category: "profile" },
+      { url: "https://www.facebook.com/photo/?fbid=987654321", facebookKind: "image_post", category: "story" },
+      { url: "https://www.facebook.com/watch/?v=10153231379946729", facebookKind: "video", category: "canonical" },
+      { url: "https://www.facebook.com/video.php?v=10153231379946729", facebookKind: "video", category: "canonical" },
+      { url: "https://www.facebook.com/facebook/videos/10153231379946729/", facebookKind: "video", category: "canonical" },
+      { url: "https://www.facebook.com/reel/123456789012345/", facebookKind: "reel", category: "canonical" },
+      { url: "https://www.facebook.com/reels/123456789012345/", facebookKind: "reel", category: "canonical" },
+      { url: "https://www.facebook.com/permalink.php?story_fbid=111222&id=333444", facebookKind: "post", category: "canonical" },
+      { url: "https://www.facebook.com/Meta/posts/pfbid02abc123", facebookKind: "post", category: "canonical" },
+      { url: "https://www.facebook.com/share/v/1AbCdEfGh/", facebookKind: "share", category: "share" },
+      { url: "https://www.facebook.com/share/1AbCdEfGh/", facebookKind: "share", category: "share" },
+      { url: "https://www.facebook.com/events/123456789/", facebookKind: "unsupported", category: "profile" },
+    ];
+
+    for (const c of cases) {
+      const classified = detectPlatformAndUrlPattern(new URL(c.url));
+      expect(classified.platform).toBe("facebook");
+      expect(classified.urlCategory).toBe(c.category);
+      expect(classified.identifiers.facebookKind).toBe(c.facebookKind);
+    }
+
+    // Rejects homepage, profile, image-only post, and invalid/unsupported Facebook URLs
+    const homeRes = await request(app).post("/api/inspect").send({ url: "https://www.facebook.com/" });
+    expect(homeRes.status).toBe(400);
+    expect(homeRes.body.code).toBe("UNSUPPORTED_URL_FORMAT");
+
+    const imgRes = await request(app)
+      .post("/api/inspect")
+      .send({ url: "https://www.facebook.com/photo/?fbid=987654321" });
+    expect(imgRes.status).toBe(404);
+    expect(imgRes.body.code).toBe("NO_DOWNLOADABLE_MEDIA");
+
+    const eventsRes = await request(app)
+      .post("/api/inspect")
+      .send({ url: "https://www.facebook.com/events/123456789/" });
+    expect(eventsRes.status).toBe(400);
+    expect(eventsRes.body.code).toBe("UNSUPPORTED_URL_FORMAT");
+
+    // Text-only post where yt-dlp returns No video found -> NO_DOWNLOADABLE_MEDIA
+    const postSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: "ERROR: [facebook] pfbid02abc123: No video found. Check if this post is accessible in your browser without being logged-in.",
+    });
+    const textPostRes = await request(app)
+      .post("/api/inspect")
+      .send({ url: "https://www.facebook.com/Meta/posts/pfbid02abc123" });
+    expect(textPostRes.status).toBe(404);
+    expect(textPostRes.body.code).toBe("NO_DOWNLOADABLE_MEDIA");
+    postSpy.mockRestore();
+
+    // Public Facebook video extraction via yt-dlp -> 200 with formats
+    const fbVideoSpy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        id: "10153231379946729",
+        title: "How to Share With Just Friends",
+        uploader: "Facebook",
+        duration: 45,
+        formats: [
+          {
+            format_id: "hd",
+            ext: "mp4",
+            vcodec: "avc1",
+            acodec: "mp4a.40.2",
+            width: 1280,
+            height: 720,
+            filesize: 5_200_000,
+          },
+        ],
+      }),
+    });
+    const fbOkRes = await request(app)
+      .post("/api/inspect")
+      .send({ url: "https://www.facebook.com/watch/?v=10153231379946729" });
+    expect(fbOkRes.status).toBe(200);
+    expect(fbOkRes.body.ok).toBe(true);
+    expect(fbOkRes.body.media.providerId).toBe("facebook");
+    expect(fbOkRes.body.media.videoFormats).toHaveLength(1);
+    fbVideoSpy.mockRestore();
   });
 
   it("differentiates private content, region restriction, auth required, network error, and temporary provider failure", async () => {

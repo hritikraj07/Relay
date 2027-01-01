@@ -397,17 +397,30 @@ export async function getProviderDiagnostics(): Promise<ProviderDiagnosticReport
       id: "facebook",
       name: "Facebook",
       urlDetectionSupported: true,
-      backendAvailable: false,
-      status: "restricted",
-      requiredDependencies: [],
-      requiredEnvVars: [],
-      capabilities: { metadata: false, formats: false, download: false, audioExtraction: false },
-      unavailableReasons: [
-        "Facebook requires authenticated access and restricts third-party automated downloading.",
+      backendAvailable: ytDlp.available,
+      status: ytDlp.available && ffmpeg.available ? "ready" : "missing_dependency",
+      requiredDependencies: [
+        { name: "yt-dlp", available: ytDlp.available },
+        { name: "FFmpeg (audio extraction & merging)", available: ffmpeg.available },
       ],
-      setupInstructions: "Use Facebook's Download Your Information tool for your own videos.",
-      testable: false,
-      connectionSummary: "Restricted by platform policy",
+      requiredEnvVars: [],
+      capabilities: {
+        metadata: ytDlp.available,
+        formats: ytDlp.available,
+        download: ytDlp.available,
+        audioExtraction: ytDlp.available && ffmpeg.available,
+      },
+      unavailableReasons: [
+        ...(!ytDlp.available ? ["yt-dlp binary is not available on the server PATH."] : []),
+        ...(!ffmpeg.available ? ["FFmpeg is missing; audio extraction and stream merging are unavailable."] : []),
+        "Profiles, pages, homepages, photo/text-only posts, and login-gated content are excluded.",
+      ],
+      setupInstructions:
+        "Supports public, non-login-walled Facebook videos, Reels, watch links, fb.watch links, and video posts out of the box via yt-dlp + FFmpeg.",
+      testable: true,
+      connectionSummary: ytDlp.available
+        ? `Ready for public videos & Reels (${ytDlp.version})`
+        : "Missing yt-dlp dependency",
     },
     {
       id: "x",

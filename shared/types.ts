@@ -159,10 +159,12 @@ export interface MediaMetadata {
 export type ProcessingState =
   | "idle"
   | "validating_url"
+  | "connecting_worker"
   | "detecting_platform"
   | "identifying_source"
   | "resolving_shared_link"
   | "fetching_metadata"
+  | "retrying_fallback"
   | "loading_formats"
   | "queued"
   | "preparing_media"
@@ -208,6 +210,12 @@ export interface DownloadJob {
   completedAt: string | null;
 }
 
+export interface InspectionTimings {
+  workerDurationMs?: number;
+  extractionMs?: number;
+  cached?: boolean;
+}
+
 export interface InspectUrlResponse {
   ok: true;
   success?: true;
@@ -218,7 +226,26 @@ export interface InspectUrlResponse {
   capabilityStatus: InspectionCapabilityStatus;
   instagramState?: InstagramUiState;
   cached: boolean;
+  timings?: InspectionTimings;
 }
+
+export type InspectionStreamEvent =
+  | {
+      type: "stage";
+      stage: ProcessingState;
+      label: string;
+      providerId?: ProviderId;
+      elapsedMs: number;
+    }
+  | {
+      type: "complete";
+      data: InspectUrlResponse;
+    }
+  | {
+      type: "error";
+      status: number;
+      error: ApiErrorResponse;
+    };
 
 export type ApiErrorCode =
   | "INVALID_URL"
@@ -369,8 +396,10 @@ export interface ApiErrorResponse {
   ok: false;
   code: string;
   message: string;
+  requestId?: string;
   stage?: string;
   diagnosticDetail?: string;
+  timings?: InspectionTimings;
   provider?: ProviderCapability;
   officialRoute?: {
     label: string;

@@ -1,5 +1,5 @@
-import { Suspense, lazy, useMemo, useRef, useState } from "react";
-import { AlertCircle, ExternalLink } from "lucide-react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, ExternalLink, RotateCcw } from "lucide-react";
 import type {
   InspectionCapabilityStatus,
   InstagramUiState,
@@ -11,14 +11,16 @@ import type {
 import { TechnicalDetailsDisclosure } from "@/components/TechnicalDetailsDisclosure";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useApp } from "@/context/AppContext";
 import { FormatSelectorPanel } from "@/features/home/FormatSelectorPanel";
+import { InspectionProgressPanel } from "@/features/home/InspectionProgressPanel";
 import { InstagramResolutionPanel } from "@/features/home/InstagramResolutionPanel";
 import { MediaPreviewPanel } from "@/features/home/MediaPreviewPanel";
 import { SupportedProvidersDialog } from "@/features/home/SupportedProvidersDialog";
 import { UrlInputForm } from "@/features/home/UrlInputForm";
-import { ApiClientError, inspectUrl } from "@/services/api";
+import { ApiClientError, inspectUrlStream } from "@/services/api";
 import { toast } from "sonner";
 
 const InstagramConnectDialog = lazy(() =>
@@ -36,26 +38,6 @@ const ImportExportDialog = lazy(() =>
     default: m.ImportExportDialog,
   }))
 );
-
-function isLikelyShortOrShareUrl(url: URL): boolean {
-  const host = url.hostname.toLowerCase().replace(/^www\./, "");
-  const shortHosts = new Set([
-    "youtu.be",
-    "instagr.am",
-    "vm.tiktok.com",
-    "vt.tiktok.com",
-    "fb.watch",
-    "t.co",
-    "redd.it",
-    "on.soundcloud.com",
-  ]);
-  if (shortHosts.has(host)) return true;
-  return /\/share\/|\/t\/|\/s\//i.test(url.pathname);
-}
-
-function isLikelyDirectMediaUrl(url: URL): boolean {
-  return /\.(mp4|webm|mov|m4v|mp3|m4a|wav|aac|ogg|opus|flac)$/i.test(url.pathname);
-}
 
 function getErrorHeading(code?: string): string {
   switch (code) {
@@ -188,6 +170,8 @@ export function HomePage() {
 
   const [urlInput, setUrlInput] = useState("");
   const [phase, setPhase] = useState<ProcessingState>("idle");
+  const [stageLabel, setStageLabel] = useState<string | null>(null);
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [media, setMedia] = useState<MediaMetadata | null>(null);
   const [resolution, setResolution] = useState<ResolvedMediaReference | null>(null);
   const [inspectionCapability, setInspectionCapability] =
@@ -196,9 +180,13 @@ export function HomePage() {
   const [officialRouteInfo, setOfficialRouteInfo] = useState<{ label: string; url: string } | undefined>(undefined);
   const [errorInfo, setErrorInfo] = useState<{
     code?: string;
+    httpStatus?: number;
+    providerName?: string;
     message: string;
     stage?: string;
     diagnosticDetail?: string;
+    requestDurationMs?: number;
+    workerDurationMs?: number;
     officialRoute?: { label: string; url: string };
     instagramState?: InstagramUiState;
     resolution?: ResolvedMediaReference;
@@ -212,25 +200,46 @@ export function HomePage() {
   const [importOpen, setImportOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const inspectSeqRef = useRef<number>(0);
+  const inspectStartedAtRef = useRef<number>(0);
   const lastInspectedUrlRef = useRef<string>("");
 
   const isInspecting =
     phase === "validating_url" ||
+    phase === "connecting_worker" ||
     phase === "detecting_platform" ||
     phase === "identifying_source" ||
     phase === "resolving_shared_link" ||
     phase === "fetching_metadata" ||
+    phase === "retrying_fallback" ||
     phase === "loading_formats";
+
+  useEffect(() => {
+    if (!isInspecting) return;
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - inspectStartedAtRef.current));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [isInspecting]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const activeJob = useMemo(
     () => (activeJobId ? jobs.find((j) => j.id === activeJobId) ?? null : null),
     [activeJobId, jobs]
   );
 
-  const handleInspect = async (rawUrl: string) => {
+  const handleInspect = async (rawUrl: string, options?: { force?: boolean }) => {
     const trimmed = rawUrl.trim();
     if (!trimmed) {
-      setErrorInfo({ message: "Invalid URL. Please paste a media link and try again." });
+      setErrorInfo({
+        code: "INVALID_URL",
+        message: "Invalid URL. Please paste a media link and try again.",
+      });
       return;
     }
 
@@ -238,22 +247,31 @@ export function HomePage() {
     try {
       parsed = new URL(trimmed);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        setErrorInfo({ message: "Only HTTP and HTTPS media links are supported." });
+        setErrorInfo({
+          code: "INVALID_URL",
+          message: "Only HTTP and HTTPS media links are supported.",
+        });
         return;
       }
     } catch {
-      setErrorInfo({ message: "Invalid URL. Please check the link and try again." });
+      setErrorInfo({
+        code: "INVALID_URL",
+        message: "Invalid URL. Please check the link and try again.",
+      });
       return;
     }
 
-    // Prevent duplicate inspection of the same already-loaded URL
-    if (media && lastInspectedUrlRef.current === parsed.toString()) {
+    // Prevent duplicate inspection of the same already-loaded URL unless explicitly retried
+    if (!options?.force && media && lastInspectedUrlRef.current === parsed.toString()) {
       return;
     }
 
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const seq = ++inspectSeqRef.current;
+    const startedAt = Date.now();
+    inspectStartedAtRef.current = startedAt;
 
     setErrorInfo(null);
     setMedia(null);
@@ -262,53 +280,41 @@ export function HomePage() {
     setMediaInstagramState(null);
     setOfficialRouteInfo(undefined);
     setActiveJobId(null);
+    setElapsedMs(0);
     setPhase("validating_url");
+    setStageLabel("Validating URL");
 
-    const directMedia = isLikelyDirectMediaUrl(parsed);
-    const shortOrShare = isLikelyShortOrShareUrl(parsed);
-
-    const timers: number[] = [];
-    if (directMedia) {
-      timers.push(
-        window.setTimeout(() => {
-          if (!controller.signal.aborted) setPhase("fetching_metadata");
-        }, 120)
-      );
-    } else {
-      timers.push(
-        window.setTimeout(() => {
-          if (!controller.signal.aborted) setPhase("detecting_platform");
-        }, 120)
-      );
-      if (shortOrShare) {
-        timers.push(
-          window.setTimeout(() => {
-            if (!controller.signal.aborted) setPhase("resolving_shared_link");
-          }, 300)
-        );
-      }
-      timers.push(
-        window.setTimeout(() => {
-          if (!controller.signal.aborted) setPhase("fetching_metadata");
-        }, shortOrShare ? 650 : 320)
-      );
-    }
+    // Immediately transition to connecting to the extraction worker once syntax validation passes
+    setPhase("connecting_worker");
+    setStageLabel("Connecting to extraction worker");
 
     try {
-      const response = await inspectUrl(trimmed, controller.signal);
-      timers.forEach((id) => window.clearTimeout(id));
+      const { response } = await inspectUrlStream(trimmed, {
+        signal: controller.signal,
+        onStage: (nextStage, nextLabel) => {
+          if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
+          setPhase(nextStage);
+          setStageLabel(nextLabel);
+        },
+      });
+      if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
       setPhase("loading_formats");
+      setStageLabel("Preparing download options");
       setMedia(response.media ?? null);
       setResolution(response.resolution);
       setInspectionCapability(response.capabilityStatus);
-      setMediaInstagramState(response.instagramState ?? response.capabilityStatus.instagramState ?? null);
+      setMediaInstagramState(
+        response.instagramState ?? response.capabilityStatus.instagramState ?? null
+      );
       setOfficialRouteInfo(response.capability.officialRoute);
       lastInspectedUrlRef.current = parsed.toString();
       setPhase("idle");
+      setStageLabel(null);
     } catch (err) {
-      timers.forEach((id) => window.clearTimeout(id));
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || inspectSeqRef.current !== seq) return;
       setPhase("failed");
+      setStageLabel(null);
+      const requestDurationMs = Date.now() - startedAt;
 
       if (err instanceof ApiClientError) {
         if (err.instagramAuth) {
@@ -316,9 +322,13 @@ export function HomePage() {
         }
         setErrorInfo({
           code: err.code,
+          httpStatus: err.status,
+          providerName: err.provider?.name,
           message: err.message,
           stage: err.stage,
           diagnosticDetail: err.diagnosticDetail,
+          requestDurationMs,
+          workerDurationMs: err.timings?.workerDurationMs,
           officialRoute: err.officialRoute,
           instagramState: err.instagramState,
           resolution: err.resolution,
@@ -326,14 +336,25 @@ export function HomePage() {
         });
       } else {
         setErrorInfo({
+          code: "WORKER_UNAVAILABLE",
+          requestDurationMs,
           message: "Could not reach the server. Please verify the app backend is running.",
         });
       }
     }
   };
 
+  const handleCancelInspect = () => {
+    abortRef.current?.abort();
+    inspectSeqRef.current += 1;
+    setPhase("idle");
+    setStageLabel(null);
+    setElapsedMs(0);
+  };
+
   const handleClear = () => {
     abortRef.current?.abort();
+    inspectSeqRef.current += 1;
     setUrlInput("");
     setMedia(null);
     setResolution(null);
@@ -342,6 +363,8 @@ export function HomePage() {
     setOfficialRouteInfo(undefined);
     setErrorInfo(null);
     setPhase("idle");
+    setStageLabel(null);
+    setElapsedMs(0);
     setActiveJobId(null);
     lastInspectedUrlRef.current = "";
   };
@@ -396,16 +419,22 @@ export function HomePage() {
             setUrlInput(val);
             if (errorInfo) setErrorInfo(null);
           }}
-          onSubmit={handleInspect}
+          onValidationError={(msg) => {
+            if (msg) {
+              setErrorInfo({ code: "INVALID_URL", message: msg });
+            } else if (errorInfo?.code === "INVALID_URL") {
+              setErrorInfo(null);
+            }
+          }}
+          onSubmit={(submittedUrl) => void handleInspect(submittedUrl, { force: true })}
           onClear={handleClear}
           isLoading={isInspecting}
-          phase={phase}
           errorMessage={errorInfo?.message ?? null}
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
           <span>
-            Supports YouTube, Vimeo, SoundCloud, Reddit, Internet Archive, and direct media URLs. Instagram supports connected Professional accounts and Data Export imports.
+            Supports YouTube, Vimeo, SoundCloud, Reddit, public Facebook videos &amp; Reels, Internet Archive, and direct media URLs.
           </span>
           <div className="flex flex-wrap items-center gap-3">
             {instagramAuth?.connected && instagramAuth.account ? (
@@ -459,7 +488,20 @@ export function HomePage() {
                     Canonical URL: {errorInfo.resolution.canonicalUrl}
                   </p>
                 ) : null}
-                <AlertDescription>{errorInfo.message}</AlertDescription>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <AlertDescription>{errorInfo.message}</AlertDescription>
+                  {urlInput.trim() && errorInfo.code !== "INVALID_URL" ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleInspect(urlInput, { force: true })}
+                    >
+                      <RotateCcw className="size-3.5" aria-hidden="true" />
+                      <span>Retry</span>
+                    </Button>
+                  ) : null}
+                </div>
                 {getRecoveryHint(errorInfo.code) ? (
                   <p className="text-xs text-[var(--muted-foreground)]">
                     {getRecoveryHint(errorInfo.code)}
@@ -478,9 +520,14 @@ export function HomePage() {
                 ) : null}
                 {errorInfo.capabilityStatus || errorInfo.diagnosticDetail || errorInfo.code ? (
                   <TechnicalDetailsDisclosure
+                    providerName={errorInfo.providerName}
+                    canonicalUrl={errorInfo.resolution?.canonicalUrl}
+                    httpStatus={errorInfo.httpStatus}
                     errorCode={errorInfo.code}
                     stage={errorInfo.stage}
                     diagnosticDetail={errorInfo.diagnosticDetail}
+                    requestDurationMs={errorInfo.requestDurationMs}
+                    workerDurationMs={errorInfo.workerDurationMs}
                     stages={errorInfo.capabilityStatus?.stages}
                     authRequiredFor={errorInfo.capabilityStatus?.authRequiredFor}
                     attemptedMethods={errorInfo.capabilityStatus?.attemptedMethods}
@@ -493,15 +540,23 @@ export function HomePage() {
       ) : null}
 
       {isInspecting ? (
-        <div
-          aria-hidden="true"
-          className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row sm:p-5"
-        >
-          <Skeleton className="aspect-video w-full sm:w-52 shrink-0" />
-          <div className="flex flex-1 flex-col gap-2.5">
-            <Skeleton className="h-5 w-32" />
-            <Skeleton className="h-6 w-3/4" />
-            <Skeleton className="h-4 w-1/2" />
+        <div className="flex flex-col gap-4">
+          <InspectionProgressPanel
+            phase={phase}
+            stageLabel={stageLabel}
+            elapsedMs={elapsedMs}
+            onCancel={handleCancelInspect}
+          />
+          <div
+            aria-hidden="true"
+            className="flex flex-col gap-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:flex-row sm:p-5"
+          >
+            <Skeleton className="aspect-video w-full sm:w-52 shrink-0" />
+            <div className="flex flex-1 flex-col gap-2.5">
+              <Skeleton className="h-5 w-32" />
+              <Skeleton className="h-6 w-3/4" />
+              <Skeleton className="h-4 w-1/2" />
+            </div>
           </div>
         </div>
       ) : null}

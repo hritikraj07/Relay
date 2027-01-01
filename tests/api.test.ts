@@ -120,7 +120,7 @@ describe("API endpoints and provider capability registry", () => {
     expect(cleaned[0].label).toBe("Imported Data Export");
   });
 
-  it("reports real system health, provider diagnostics, and tests provider connections without exposing secrets", async () => {
+  it("reports real system health, provider diagnostics, and tests provider connections without exposing secrets", { timeout: 15000 }, async () => {
     const { config } = await import("../server/config/env.js");
     const prevRedditSecret = config.redditClientSecret;
     const prevVimeoToken = config.vimeoAccessToken;

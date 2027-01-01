@@ -4,12 +4,16 @@ import type {
   FilenameConvention,
   InspectUrlResponse,
   InspectionCapabilityStatus,
+  InspectionStreamEvent,
+  InspectionTimings,
   InstagramAuthStatus,
   InstagramMediaItem,
   InstagramUiState,
   MediaTypeKind,
+  ProcessingState,
   ProviderCapability,
   ProviderDiagnosticReport,
+  ProviderId,
   ProviderTestResult,
   ResolvedMediaReference,
   ServerStorageInfo,
@@ -19,8 +23,10 @@ import type {
 export class ApiClientError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly requestId?: string;
   readonly stage?: string;
   readonly diagnosticDetail?: string;
+  readonly timings?: InspectionTimings;
   readonly provider?: ProviderCapability;
   readonly officialRoute?: { label: string; url: string };
   readonly instagramState?: InstagramUiState;
@@ -33,8 +39,10 @@ export class ApiClientError extends Error {
     this.name = "ApiClientError";
     this.code = payload.code;
     this.status = status;
+    this.requestId = payload.requestId;
     this.stage = payload.stage;
     this.diagnosticDetail = payload.diagnosticDetail;
+    this.timings = payload.timings;
     this.provider = payload.provider;
     this.officialRoute = payload.officialRoute;
     this.instagramState = payload.instagramState;
@@ -112,16 +120,7 @@ export async function testProviderConnection(providerId: string): Promise<Provid
   return data.result;
 }
 
-export async function inspectUrl(
-  url: string,
-  signal?: AbortSignal
-): Promise<InspectUrlResponse> {
-  const data = await requestJson<InspectUrlResponse>("/api/inspect", {
-    method: "POST",
-    body: JSON.stringify({ url }),
-    signal,
-  });
-
+function validateInspectPayload(data: InspectUrlResponse | null | undefined): InspectUrlResponse {
   if (
     !data ||
     data.ok !== true ||
@@ -139,8 +138,144 @@ export async function inspectUrl(
       502
     );
   }
-
   return data;
+}
+
+export async function inspectUrl(
+  url: string,
+  signal?: AbortSignal
+): Promise<InspectUrlResponse> {
+  const data = await requestJson<InspectUrlResponse>("/api/inspect", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+    signal,
+  });
+
+  return validateInspectPayload(data);
+}
+
+export async function inspectUrlStream(
+  url: string,
+  options: {
+    signal?: AbortSignal;
+    onStage?: (stage: ProcessingState, label: string, providerId?: ProviderId) => void;
+  } = {}
+): Promise<{ response: InspectUrlResponse; requestDurationMs: number }> {
+  const startedAt = performance.now();
+  const res = await fetch("/api/inspect/stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify({ url }),
+    signal: options.signal,
+  });
+
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (!res.ok || !contentType.includes("text/event-stream") || !res.body) {
+    const data = (await res.json().catch(() => null)) as
+      | (InspectUrlResponse & { ok?: boolean })
+      | ApiErrorResponse
+      | null;
+
+    if (res.ok && data && "ok" in data && data.ok === true) {
+      return {
+        response: validateInspectPayload(data as InspectUrlResponse),
+        requestDurationMs: Math.round(performance.now() - startedAt),
+      };
+    }
+
+    const errPayload: ApiErrorResponse =
+      data && "code" in data && "message" in data
+        ? (data as ApiErrorResponse)
+        : res.status === 502 || res.status === 503
+          ? {
+              ok: false,
+              code: "WORKER_UNAVAILABLE",
+              message: "The media worker service is temporarily unavailable.",
+            }
+          : res.status === 504
+            ? {
+                ok: false,
+                code: "EXTRACTION_TIMEOUT",
+                message: "The request timed out while waiting for the media worker.",
+              }
+            : res.status === 401
+              ? {
+                  ok: false,
+                  code: "WORKER_AUTH_ERROR",
+                  message: "Worker authentication failed.",
+                }
+              : {
+                  ok: false,
+                  code: "INVALID_WORKER_RESPONSE",
+                  message: "Received an invalid or non-JSON response from the server.",
+                };
+    throw new ApiClientError(errPayload, res.status || 502);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completed: InspectUrlResponse | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf("\n\n");
+
+      const dataLines = frame
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trimStart());
+      if (dataLines.length === 0) continue;
+
+      let event: InspectionStreamEvent;
+      try {
+        event = JSON.parse(dataLines.join("\n")) as InspectionStreamEvent;
+      } catch {
+        throw new ApiClientError(
+          {
+            ok: false,
+            code: "INVALID_WORKER_RESPONSE",
+            message: "Received malformed event data from the inspection stream.",
+          },
+          502
+        );
+      }
+
+      if (event.type === "stage") {
+        options.onStage?.(event.stage, event.label, event.providerId);
+      } else if (event.type === "error") {
+        throw new ApiClientError(event.error, event.status || 502);
+      } else if (event.type === "complete") {
+        completed = validateInspectPayload(event.data);
+      }
+    }
+  }
+
+  if (!completed) {
+    throw new ApiClientError(
+      {
+        ok: false,
+        code: "INVALID_WORKER_RESPONSE",
+        message: "The inspection stream ended before completing.",
+      },
+      502
+    );
+  }
+
+  return {
+    response: completed,
+    requestDurationMs: Math.round(performance.now() - startedAt),
+  };
 }
 
 export async function fetchDownloads(): Promise<DownloadJob[]> {

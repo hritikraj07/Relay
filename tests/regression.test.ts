@@ -9,6 +9,7 @@ import { handleProxyRequest } from "../api/index.js";
 import { config } from "../server/config/env.js";
 import { createApp } from "../server/index.js";
 import { toUnifiedAdapter } from "../server/providers/adapter.js";
+import { clearInspectionCache } from "../server/providers/registry.js";
 import { youtubeProvider } from "../server/providers/youtube.js";
 import { buildYtDlpMetadata, type YtDlpInfoJson } from "../server/providers/ytdlpHelper.js";
 import { jobStore } from "../server/services/jobStore.js";
@@ -742,6 +743,68 @@ describe("Relay comprehensive regression suite", () => {
       expect(timeoutRes.body.code).toBe("EXTRACTION_TIMEOUT");
     } finally {
       timeoutSpy.mockRestore();
+    }
+  });
+
+  it("22. caches repeated inspections, deduplicates concurrent in-flight requests, and streams real SSE stages", async () => {
+    clearInspectionCache();
+    let binaryCalls = 0;
+    const spy = vi.spyOn(mediaTools, "runSafeBinary").mockImplementation(async () => {
+      binaryCalls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          id: "cacheTest123",
+          title: "Cached Stream Video",
+          duration: 30,
+          formats: [
+            {
+              format_id: "18",
+              ext: "mp4",
+              vcodec: "avc1.42001E",
+              acodec: "mp4a.40.2",
+              width: 640,
+              height: 360,
+              filesize: 800_000,
+            },
+          ],
+        }),
+      };
+    });
+
+    try {
+      const testUrl = "https://www.youtube.com/watch?v=cacheTest12";
+      // Two concurrent calls must share a single yt-dlp invocation
+      const [r1, r2] = await Promise.all([
+        request(app).post("/api/inspect").send({ url: testUrl }),
+        request(app).post("/api/inspect").send({ url: testUrl }),
+      ]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(binaryCalls).toBe(1);
+      expect(r1.body.timings.workerDurationMs).toBeTypeOf("number");
+
+      // Subsequent call hits cache without invoking yt-dlp
+      const r3 = await request(app).post("/api/inspect").send({ url: testUrl });
+      expect(r3.status).toBe(200);
+      expect(r3.body.cached).toBe(true);
+      expect(binaryCalls).toBe(1);
+
+      // /api/inspect/stream emits real stage + complete SSE frames
+      clearInspectionCache();
+      const streamRes = await request(app)
+        .post("/api/inspect/stream")
+        .send({ url: testUrl });
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers["content-type"]).toContain("text/event-stream");
+      expect(streamRes.text).toContain('"type":"stage"');
+      expect(streamRes.text).toContain('"type":"complete"');
+      expect(binaryCalls).toBe(2);
+    } finally {
+      spy.mockRestore();
+      clearInspectionCache();
     }
   });
 });

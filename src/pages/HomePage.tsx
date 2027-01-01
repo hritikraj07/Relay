@@ -68,6 +68,8 @@ function getErrorHeading(code?: string, providerId?: ProviderId): string {
     case "UNSUPPORTED_URL_FORMAT":
     case "SSRF_BLOCKED":
       return "Invalid or unsupported URL";
+    case "UNSUPPORTED_MEDIA":
+      return "Unsupported media";
     case "REDIRECT_FAILED":
     case "REDIRECT_LOOP":
     case "UNSAFE_REDIRECT":
@@ -112,6 +114,7 @@ function getErrorHeading(code?: string, providerId?: ProviderId): string {
     case "MEDIA_UNAVAILABLE":
       return "No downloadable media";
     case "RATE_LIMITED":
+    case "BOT_CHALLENGE":
       return providerId === "youtube"
         ? "YouTube is temporarily unavailable"
         : "Temporary provider issue";
@@ -168,7 +171,10 @@ function getRecoveryHint(code?: string): string | null {
     case "MEDIA_UNAVAILABLE":
       return "Verify the post still exists and contains an audio or video stream (text-only or image-only posts have no streams).";
     case "RATE_LIMITED":
+    case "BOT_CHALLENGE":
       return "YouTube is limiting automated requests from our extraction server. Availability is not guaranteed after the countdown. You can also try another supported provider below.";
+    case "UNSUPPORTED_MEDIA":
+      return "DRM-protected, active livestream, or unsupported container formats cannot be extracted.";
     case "PROVIDER_UNAVAILABLE":
       return "Wait a few moments and retry inspecting the URL.";
     case "NETWORK_ERROR":
@@ -232,6 +238,7 @@ export function HomePage() {
   const [igConnectOpen, setIgConnectOpen] = useState(false);
   const [igMediaOpen, setIgMediaOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importSourceMode, setImportSourceMode] = useState<"instagram" | "owned_media">("instagram");
 
   const abortRef = useRef<AbortController | null>(null);
   const inspectSeqRef = useRef<number>(0);
@@ -344,9 +351,13 @@ export function HomePage() {
         1,
         Math.ceil((rateLimitCooldown.retryAtMs - Date.now()) / 1000)
       );
+      setRateLimitCooldown({
+        retryAtMs: rateLimitCooldown.retryAtMs,
+        providerId: "youtube",
+      });
       setCooldownNowMs(Date.now());
       setErrorInfo((prev) => ({
-        code: "RATE_LIMITED",
+        code: prev?.code === "BOT_CHALLENGE" ? "BOT_CHALLENGE" : "RATE_LIMITED",
         httpStatus: 429,
         providerId: "youtube",
         providerName: "YouTube",
@@ -442,7 +453,7 @@ export function HomePage() {
           err.provider?.id ?? (isYouTubeUrlString(trimmed) ? "youtube" : undefined);
         const inferredProviderName =
           err.provider?.name ?? (inferredProviderId === "youtube" ? "YouTube" : undefined);
-        if (err.code === "RATE_LIMITED") {
+        if (err.code === "RATE_LIMITED" || err.code === "BOT_CHALLENGE") {
           const parsedRetryAt = err.retryAt ? Date.parse(err.retryAt) : Number.NaN;
           const retryAtMs =
             Number.isFinite(parsedRetryAt) && parsedRetryAt > Date.now()
@@ -639,20 +650,24 @@ export function HomePage() {
                       size="sm"
                       variant="outline"
                       disabled={
-                        errorInfo.code === "RATE_LIMITED" && cooldownSecondsRemaining > 0
+                        (errorInfo.code === "RATE_LIMITED" ||
+                          errorInfo.code === "BOT_CHALLENGE") &&
+                        cooldownSecondsRemaining > 0
                       }
                       onClick={() => void handleInspect(urlInput, { force: true })}
                     >
                       <RotateCcw className="size-3.5" aria-hidden="true" />
                       <span>
-                        {errorInfo.code === "RATE_LIMITED" && cooldownSecondsRemaining > 0
+                        {(errorInfo.code === "RATE_LIMITED" ||
+                          errorInfo.code === "BOT_CHALLENGE") &&
+                        cooldownSecondsRemaining > 0
                           ? `Retry in ${cooldownSecondsRemaining}s`
                           : "Retry"}
                       </span>
                     </Button>
                   ) : null}
                 </div>
-                {errorInfo.code === "RATE_LIMITED" ? (
+                {errorInfo.code === "RATE_LIMITED" || errorInfo.code === "BOT_CHALLENGE" ? (
                   <div className="flex flex-col gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] px-3 py-2.5 text-xs">
                     {cooldownSecondsRemaining > 0 ? (
                       <p className="font-medium text-[var(--foreground)]">
@@ -685,6 +700,17 @@ export function HomePage() {
                         }}
                       >
                         Try another provider link
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setImportSourceMode("owned_media");
+                          setImportOpen(true);
+                        }}
+                      >
+                        Import owned media
                       </Button>
                       <button
                         type="button"
@@ -850,7 +876,11 @@ export function HomePage() {
         {importOpen ? (
           <ImportExportDialog
             open={importOpen}
-            onOpenChange={setImportOpen}
+            onOpenChange={(nextOpen) => {
+              setImportOpen(nextOpen);
+              if (!nextOpen) setImportSourceMode("instagram");
+            }}
+            sourceMode={importSourceMode}
             onImported={(imported) => {
               mergeImportedJobs(imported);
               if (urlInput.trim()) {

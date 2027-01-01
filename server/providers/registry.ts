@@ -245,6 +245,7 @@ export async function inspectMediaUrl(
         providerId,
         provider.capability,
         {
+          code: cooldown.code,
           retryAfterSeconds: cooldown.retryAfterSeconds,
           retryAt: cooldown.retryAt,
           diagnosticDetail: cooldown.diagnosticDetail,
@@ -339,13 +340,17 @@ export async function inspectMediaUrl(
                 };
               }
             } catch (err) {
-              if (isAppError(err) && err.code === "RATE_LIMITED") {
+              if (
+                isAppError(err) &&
+                (err.code === "RATE_LIMITED" || err.code === "BOT_CHALLENGE")
+              ) {
                 const recorded = recordProviderRateLimit(providerId, {
+                  code: err.code,
                   retryAfterSeconds: err.retryAfterSeconds,
                   diagnosticDetail: err.diagnosticDetail,
                 });
                 throw new AppError(
-                  "RATE_LIMITED",
+                  err.code,
                   err.message,
                   429,
                   provider.capability,

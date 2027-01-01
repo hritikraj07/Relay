@@ -871,12 +871,12 @@ describe("Relay comprehensive regression suite", () => {
     });
 
     try {
-      // First YouTube request hits bot check: must NOT spawn a 2nd fallback yt-dlp process
+      // First YouTube request hits bot check: returns BOT_CHALLENGE without spawning fallback yt-dlp
       const r1 = await request(app)
         .post("/api/inspect")
         .send({ url: "https://www.youtube.com/watch?v=6ySoSwzF-7o" });
       expect(r1.status).toBe(429);
-      expect(r1.body.code).toBe("RATE_LIMITED");
+      expect(r1.body.code).toBe("BOT_CHALLENGE");
       expect(r1.body.message).toBe(
         "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
       );
@@ -892,7 +892,7 @@ describe("Relay comprehensive regression suite", () => {
         .post("/api/inspect")
         .send({ url: "https://www.youtube.com/watch?v=AnotherVid1" });
       expect(r2.status).toBe(429);
-      expect(r2.body.code).toBe("RATE_LIMITED");
+      expect(r2.body.code).toBe("BOT_CHALLENGE");
       expect(r2.body.stage).toBe("youtube_rate_limit_cooldown");
       expect(binaryCalls).toBe(1);
 
@@ -1019,5 +1019,103 @@ describe("Relay comprehensive regression suite", () => {
       spy.mockRestore();
       clearInspectionCache();
     }
+  });
+
+  it("24. never masks fallback BOT_CHALLENGE behind timeout, enables Vimeo public embed fallback, preserves Facebook HD/SD, and rejects invalid downloaded files", async () => {
+    clearInspectionCache();
+    const { AppError } = await import("../server/utils/errors.js");
+    const { validateDownloadedMediaFile } = await import("../server/utils/streamDownload.js");
+
+    // 1. Primary timeout followed by BOT_CHALLENGE on fallback must surface BOT_CHALLENGE (429), not 504 timeout
+    const botSpy = vi
+      .spyOn(mediaTools, "runSafeBinary")
+      .mockRejectedValueOnce(new AppError("TIMEOUT", "Processing timed out.", 504))
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "",
+        stderr: "ERROR: [youtube] zzzzzzzzzz1: Sign in to confirm you're not a bot.",
+      });
+    try {
+      const res = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=zzzzzzzzzz1" });
+      expect(res.status).toBe(429);
+      expect(res.body.code).toBe("BOT_CHALLENGE");
+    } finally {
+      botSpy.mockRestore();
+      clearInspectionCache();
+    }
+
+    // 2. Vimeo web AUTH_REQUIRED automatically tries public embed player.vimeo.com/video/<id>
+    const vimeoSpy = vi
+      .spyOn(mediaTools, "runSafeBinary")
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "",
+        stderr: "ERROR: [vimeo] 76979871: The web client only works when logged-in.",
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          id: "76979871",
+          title: "The New Vimeo Player",
+          duration: 62,
+          formats: [
+            {
+              format_id: "hls-720",
+              ext: "mp4",
+              vcodec: "avc1.4D401F",
+              acodec: "mp4a.40.2",
+              width: 1280,
+              height: 720,
+              protocol: "https",
+            },
+          ],
+        }),
+      });
+    try {
+      const vRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://vimeo.com/76979871" });
+      expect(vRes.status).toBe(200);
+      expect(vRes.body.capabilityStatus.downloadPermitted).toBe(true);
+      expect(vRes.body.media.normalizedUrl).toBe("https://player.vimeo.com/video/76979871");
+      expect(vRes.body.media.videoFormats).toHaveLength(1);
+    } finally {
+      vimeoSpy.mockRestore();
+      clearInspectionCache();
+    }
+
+    // 3. Facebook progressive HD & SD without height/codec fields remain separate formats + audio extraction enabled
+    const fbMeta = buildYtDlpMetadata({
+      info: {
+        id: "10153231379946729",
+        title: "Facebook Public Video",
+        duration: 45,
+        formats: [
+          { format_id: "sd", ext: "mp4", protocol: "https" },
+          { format_id: "hd", ext: "mp4", protocol: "https" },
+        ],
+      },
+      providerId: "facebook",
+      providerName: "Facebook",
+      sourceUrl: "https://www.facebook.com/watch/?v=10153231379946729",
+      normalizedUrl: "https://www.facebook.com/watch/?v=10153231379946729",
+      allowVideo: true,
+      allowAudio: true,
+    });
+    expect(fbMeta.videoFormats).toHaveLength(2);
+    expect(fbMeta.videoFormats.map((v) => v.label)).toEqual(["HD Quality", "SD Quality"]);
+    expect(fbMeta.audioFormats.length).toBeGreaterThan(0);
+
+    // 4. Downloaded file integrity guard rejects HTML error payloads saved to disk
+    await fsp.mkdir(config.tempDir, { recursive: true });
+    const badHtmlPath = path.join(config.tempDir, "fake-video-page.mp4");
+    await fsp.writeFile(badHtmlPath, "<!DOCTYPE html><html><body>403 Forbidden</body></html>", "utf8");
+    await expect(validateDownloadedMediaFile(badHtmlPath)).rejects.toMatchObject({
+      code: "MEDIA_UNAVAILABLE",
+    });
+    expect(fs.existsSync(badHtmlPath)).toBe(false);
   });
 });

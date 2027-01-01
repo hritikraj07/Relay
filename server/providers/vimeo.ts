@@ -1,8 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import type {
   AudioFormatOption,
   MediaMetadata,
@@ -14,7 +10,10 @@ import { config } from "../config/env.js";
 import { safeFetch } from "../security/ssrf.js";
 import { AppError, isAppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
-import { runSafeBinary } from "../utils/mediaTools.js";
+import {
+  streamHttpMediaToFile,
+  transcodeFileAudioWithFfmpeg,
+} from "../utils/streamDownload.js";
 import { buildYtDlpMetadata, downloadWithYtDlp, inspectWithYtDlp } from "./ytdlpHelper.js";
 import type {
   MediaProvider,
@@ -269,60 +268,93 @@ export const vimeoProvider: MediaProvider = {
       });
     }
 
-    // 2. Public yt-dlp stream extraction
-    try {
-      const info = await inspectWithYtDlp(normalizedUrl, this.capability, signal);
-      const media = buildYtDlpMetadata({
-        info: {
-          ...info,
-          title: officialTitle || info.title,
-          uploader: officialCreator || info.uploader,
-          thumbnail: officialThumb || info.thumbnail,
-        },
-        providerId: "vimeo",
-        providerName: "Vimeo",
-        sourceUrl: ref.originalUrl,
-        normalizedUrl,
-        allowVideo: true,
-        allowAudio: true,
-      });
+    // 2. Public yt-dlp stream extraction (try canonical web URL, then public player.vimeo.com embed URL if web requires login)
+    const embedUrl = `https://player.vimeo.com/video/${vimeoId}`;
+    const candidateUrls =
+      normalizedUrl === embedUrl ? [normalizedUrl] : [normalizedUrl, embedUrl];
 
-      if (media.videoFormats.length === 0 && media.audioFormats.length === 0) {
-        throw new AppError(
-          "NO_DOWNLOADABLE_MEDIA",
-          "No downloadable video or audio streams are available for this Vimeo video.",
-          404,
-          this.capability,
-          { resolution: ref }
-        );
+    let lastExtractErr: unknown = null;
+    for (const targetUrl of candidateUrls) {
+      const isEmbedAttempt = targetUrl === embedUrl && normalizedUrl !== embedUrl;
+      try {
+        const info = await inspectWithYtDlp(targetUrl, this.capability, signal);
+        const media = buildYtDlpMetadata({
+          info: {
+            ...info,
+            title: officialTitle || info.title,
+            uploader: officialCreator || info.uploader,
+            thumbnail: officialThumb || info.thumbnail,
+          },
+          providerId: "vimeo",
+          providerName: "Vimeo",
+          sourceUrl: ref.originalUrl,
+          normalizedUrl: targetUrl,
+          allowVideo: true,
+          allowAudio: true,
+        });
+
+        if (media.videoFormats.length === 0 && media.audioFormats.length === 0) {
+          throw new AppError(
+            "NO_DOWNLOADABLE_MEDIA",
+            "No downloadable video or audio streams are available for this Vimeo video.",
+            404,
+            this.capability,
+            { resolution: ref }
+          );
+        }
+
+        attemptedMethods.push({
+          method: isEmbedAttempt ? "vimeo_embed" : "yt_dlp_web",
+          label: isEmbedAttempt ? "Public Vimeo Embed Player" : "Public web stream extraction",
+          status: "succeeded",
+          detail: `Retrieved ${media.videoFormats.length} video and ${media.audioFormats.length} audio formats.`,
+        });
+
+        return {
+          media,
+          capabilityStatus: {
+            urlRecognized: true,
+            urlResolved: true,
+            metadataAvailable: true,
+            formatsAvailable: true,
+            downloadPermitted: true,
+            authenticationRequired: false,
+            accessRestricted: false,
+            unsupportedByProvider: false,
+            contentTypeLabel: "Vimeo Video",
+            stages: ["URL_RECOGNIZED", "URL_RESOLVED", "METADATA_RETRIEVED", "DOWNLOAD_PERMITTED"],
+            authRequiredFor: null,
+            attemptedMethods,
+            reason: "Vimeo metadata and formats retrieved.",
+          },
+        };
+      } catch (err) {
+        lastExtractErr = err;
+        if (isAppError(err) && err.code === "CANCELLED") {
+          throw err;
+        }
+        const canTryEmbedFallback =
+          !isEmbedAttempt &&
+          candidateUrls.length > 1 &&
+          isAppError(err) &&
+          (err.code === "AUTH_REQUIRED" ||
+            err.code === "ACCESS_RESTRICTED" ||
+            err.code === "EXTRACTION_FAILED");
+        if (canTryEmbedFallback) {
+          attemptedMethods.push({
+            method: "yt_dlp_web",
+            label: "Public web stream extraction",
+            status: err.code === "AUTH_REQUIRED" ? "requires_authentication" : "failed",
+            detail: "Vimeo web page requested login; checking public embed player.",
+          });
+          continue;
+        }
+        break;
       }
+    }
 
-      attemptedMethods.push({
-        method: "yt_dlp_web",
-        label: "Public web stream extraction",
-        status: "succeeded",
-        detail: `Retrieved ${media.videoFormats.length} video and ${media.audioFormats.length} audio formats.`,
-      });
-
-      return {
-        media,
-        capabilityStatus: {
-          urlRecognized: true,
-          urlResolved: true,
-          metadataAvailable: true,
-          formatsAvailable: true,
-          downloadPermitted: true,
-          authenticationRequired: false,
-          accessRestricted: false,
-          unsupportedByProvider: false,
-          contentTypeLabel: "Vimeo Video",
-          stages: ["URL_RECOGNIZED", "URL_RESOLVED", "METADATA_RETRIEVED", "DOWNLOAD_PERMITTED"],
-          authRequiredFor: null,
-          attemptedMethods,
-          reason: "Vimeo metadata and formats retrieved.",
-        },
-      };
-    } catch (err) {
+    {
+      const err = lastExtractErr;
       const errMsg = isAppError(err) ? err.message : "Vimeo stream extraction failed.";
       const isAuth = isAppError(err) && err.code === "AUTH_REQUIRED";
       const isTransientFailure =
@@ -334,8 +366,9 @@ export const vimeoProvider: MediaProvider = {
           err.code === "PROVIDER_UNAVAILABLE");
 
       attemptedMethods.push({
-        method: "yt_dlp_web",
-        label: "Public web stream extraction",
+        method: normalizedUrl === embedUrl ? "yt_dlp_web" : "vimeo_embed",
+        label:
+          normalizedUrl === embedUrl ? "Public web stream extraction" : "Public Vimeo Embed Player",
         status: isAuth
           ? "requires_authentication"
           : isTransientFailure
@@ -464,86 +497,35 @@ export const vimeoProvider: MediaProvider = {
         etaSeconds: null,
       });
 
-      const { response } = await safeFetch(targetUrl, {
-        timeoutMs: config.processTimeoutMs,
-        signal,
-      });
-      if (!response.ok || !response.body) {
-        throw new AppError("MEDIA_UNAVAILABLE", "Could not download Vimeo video stream.", 502, this.capability);
-      }
-
-      const totalHeader = response.headers.get("content-length");
-      const totalBytes = totalHeader ? Number.parseInt(totalHeader, 10) : null;
       const rawPath = isExtract ? `${outputBasePath}.source.mp4` : `${outputBasePath}.${targetExt}`;
-      let downloadedBytes = 0;
-      const startMs = Date.now();
-      const reader = response.body.getReader();
-
-      const nodeStream = new Readable({
-        async read() {
-          try {
-            const { done, value } = await reader.read();
-            if (done) {
-              this.push(null);
-              return;
-            }
-            downloadedBytes += value.byteLength;
-            if (downloadedBytes > config.maxFileSizeBytes) {
-              this.destroy(new AppError("FILE_TOO_LARGE", "Media exceeds maximum allowed size.", 413));
-              return;
-            }
-            const elapsed = Math.max(0.25, (Date.now() - startMs) / 1000);
-            const speed = Math.round(downloadedBytes / elapsed);
-            const capPct = isExtract ? 80 : 99;
-            const pct = totalBytes
-              ? Math.min(capPct, Math.round((downloadedBytes / totalBytes) * capPct))
-              : null;
-            onProgress({
-              status: "processing",
-              progressPercent: pct,
-              downloadedBytes,
-              totalBytes,
-              speedBytesPerSec: speed,
-              etaSeconds: totalBytes && speed > 0 ? Math.max(0, Math.round((totalBytes - downloadedBytes) / speed)) : null,
-            });
-            this.push(Buffer.from(value));
-          } catch (err) {
-            this.destroy(err instanceof Error ? err : new Error("Stream failed"));
-          }
-        },
+      const { bytesWritten } = await streamHttpMediaToFile({
+        url: targetUrl,
+        destPath: rawPath,
+        capability: this.capability,
+        signal,
+        progressCapPercent: isExtract ? 80 : 99,
+        onProgress,
       });
-
-      try {
-        await pipeline(nodeStream, fs.createWriteStream(rawPath), { signal });
-      } catch (err) {
-        await fsp.rm(rawPath, { force: true }).catch(() => {});
-        if (signal.aborted) {
-          throw new AppError("CANCELLED", "Your download was cancelled.", 499, this.capability);
-        }
-        throw err;
-      }
 
       let finalPath = rawPath;
+      let finalSize = bytesWritten;
       if (isExtract) {
         finalPath = `${outputBasePath}.${targetExt}`;
-        const ff = await runSafeBinary(
-          "ffmpeg",
-          ["-y", "-i", rawPath, "-vn", "-b:a", extractBitrate, finalPath],
-          { timeoutMs: config.processTimeoutMs, signal }
-        );
-        await fsp.rm(rawPath, { force: true }).catch(() => {});
-        if (ff.exitCode !== 0) {
-          await fsp.rm(finalPath, { force: true }).catch(() => {});
-          throw new AppError("PROCESSING_FAILED", "Audio extraction failed.", 500, this.capability);
-        }
+        finalSize = await transcodeFileAudioWithFfmpeg({
+          sourcePath: rawPath,
+          destPath: finalPath,
+          targetExt,
+          bitrateKbps: extractBitrate,
+          capability: this.capability,
+          signal,
+        });
       }
 
-      const stat = await fsp.stat(finalPath);
       return {
         filePath: finalPath,
         extension: targetExt,
         mimeType: targetExt === "mp3" ? "audio/mpeg" : "video/mp4",
-        fileSizeBytes: stat.size,
+        fileSizeBytes: finalSize,
       };
     }
 

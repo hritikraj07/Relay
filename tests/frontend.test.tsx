@@ -374,7 +374,7 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
         );
       }
 
-      // Call 2: fails with YouTube 429 RATE_LIMITED (2s cooldown for fast test)
+      // Call 2: fails with YouTube 429 BOT_CHALLENGE (2s cooldown for fast test)
       if (callCount === 2) {
         return makeSseResponse([
           `data: ${JSON.stringify({
@@ -382,7 +382,7 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
             status: 429,
             error: {
               ok: false,
-              code: "RATE_LIMITED",
+              code: "BOT_CHALLENGE",
               message:
                 "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link.",
               stage: "ytdlp_inspect_error",
@@ -529,6 +529,7 @@ describe("Frontend UX: autofocus, paste, ETA progress bar, rate-limit cooldown, 
       "Availability is not guaranteed after the countdown"
     );
     expect(container.textContent).toContain("Try another provider link");
+    expect(container.textContent).toContain("Import owned media");
     expect(container.textContent).toContain("Google Takeout (download your own uploads)");
     expect(input.value).toBe(ytRateUrl);
 

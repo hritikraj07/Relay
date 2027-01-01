@@ -116,6 +116,7 @@ interface ProviderRuntimeState {
   queue: QueueWaiter[];
   consecutiveRateLimits: number;
   cooldownUntilMs: number;
+  lastRateLimitCode?: "RATE_LIMITED" | "BOT_CHALLENGE";
   lastRateLimitDiagnostic?: string;
   durationHistoryMs: number[];
 }
@@ -155,6 +156,7 @@ export function resetProviderRequestStates(): void {
 
 export interface CooldownStatus {
   active: boolean;
+  code: "RATE_LIMITED" | "BOT_CHALLENGE";
   retryAfterSeconds: number;
   retryAt: string | null;
   diagnosticDetail?: string;
@@ -168,6 +170,7 @@ export function getProviderCooldownState(providerId: ProviderId): CooldownStatus
     const remainingMs = state.cooldownUntilMs - now;
     return {
       active: true,
+      code: state.lastRateLimitCode ?? "RATE_LIMITED",
       retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
       retryAt: new Date(state.cooldownUntilMs).toISOString(),
       diagnosticDetail: state.lastRateLimitDiagnostic,
@@ -176,6 +179,7 @@ export function getProviderCooldownState(providerId: ProviderId): CooldownStatus
   }
   return {
     active: false,
+    code: "RATE_LIMITED",
     retryAfterSeconds: 0,
     retryAt: null,
     consecutiveHits: state.consecutiveRateLimits,
@@ -185,6 +189,7 @@ export function getProviderCooldownState(providerId: ProviderId): CooldownStatus
 export function recordProviderRateLimit(
   providerId: ProviderId,
   options?: {
+    code?: "RATE_LIMITED" | "BOT_CHALLENGE";
     retryAfterSeconds?: number;
     diagnosticDetail?: string;
   }
@@ -216,6 +221,7 @@ export function recordProviderRateLimit(
 
   const cooldownMs = Math.max(computedMs, requestedMs);
   state.cooldownUntilMs = Math.max(state.cooldownUntilMs, Date.now() + cooldownMs);
+  state.lastRateLimitCode = options?.code ?? state.lastRateLimitCode ?? "RATE_LIMITED";
   if (options?.diagnosticDetail) {
     state.lastRateLimitDiagnostic = options.diagnosticDetail;
   }
@@ -238,6 +244,7 @@ export function recordProviderSuccess(providerId: ProviderId, durationMs: number
   const state = getState(providerId);
   state.consecutiveRateLimits = 0;
   state.cooldownUntilMs = 0;
+  state.lastRateLimitCode = undefined;
   state.lastRateLimitDiagnostic = undefined;
 
   if (Number.isFinite(durationMs) && durationMs > 0 && durationMs <= 60_000) {
@@ -314,7 +321,12 @@ export function getProviderEtaEstimate(
 export function buildRateLimitError(
   providerId: ProviderId,
   capability: ProviderCapability,
-  cooldown: { retryAfterSeconds: number; retryAt: string; diagnosticDetail?: string },
+  cooldown: {
+    code?: "RATE_LIMITED" | "BOT_CHALLENGE";
+    retryAfterSeconds: number;
+    retryAt: string;
+    diagnosticDetail?: string;
+  },
   stage = "provider_rate_limit_cooldown"
 ): AppError {
   const message =
@@ -322,7 +334,7 @@ export function buildRateLimitError(
       ? "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
       : `${capability.name} temporarily rate-limited automated requests. Please wait before trying again.`;
 
-  return new AppError("RATE_LIMITED", message, 429, capability, {
+  return new AppError(cooldown.code ?? "RATE_LIMITED", message, 429, capability, {
     stage,
     retryAfterSeconds: cooldown.retryAfterSeconds,
     retryAt: cooldown.retryAt,
@@ -381,6 +393,7 @@ export async function runWithProviderSlot<T>(
       providerId,
       capability,
       {
+        code: cooldown.code,
         retryAfterSeconds: cooldown.retryAfterSeconds,
         retryAt: cooldown.retryAt,
         diagnosticDetail: cooldown.diagnosticDetail,
@@ -454,6 +467,7 @@ export async function runWithProviderSlot<T>(
         providerId,
         capability,
         {
+          code: postQueueCooldown.code,
           retryAfterSeconds: postQueueCooldown.retryAfterSeconds,
           retryAt: postQueueCooldown.retryAt,
           diagnosticDetail: postQueueCooldown.diagnosticDetail,

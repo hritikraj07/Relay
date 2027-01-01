@@ -17,6 +17,7 @@ import { AppError, isAppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { logger, redactUrl } from "../utils/logger.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
+import { validateDownloadedMediaFile } from "../utils/streamDownload.js";
 import type { PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
 
 interface YtDlpRawFormat {
@@ -251,7 +252,7 @@ function mapYtDlpError(
 
   if (lower.includes("drm")) {
     return new AppError(
-      "DOWNLOAD_NOT_PERMITTED",
+      "UNSUPPORTED_MEDIA",
       "This media is protected by DRM and cannot be downloaded.",
       403,
       capability,
@@ -288,6 +289,17 @@ function mapYtDlpError(
     );
   }
   if (
+    lower.includes("confirm you're not a bot") ||
+    lower.includes("confirm you’re not a bot") ||
+    lower.includes("not a bot")
+  ) {
+    const botMessage =
+      capability.id === "youtube"
+        ? "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
+        : "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.";
+    return new AppError("BOT_CHALLENGE", botMessage, 429, capability, diagOpts);
+  }
+  if (
     lower.includes("too many requests") ||
     lower.includes("http error 429") ||
     lower.includes("please wait a few minutes") ||
@@ -302,17 +314,6 @@ function mapYtDlpError(
       ...diagOpts,
       retryAfterSeconds,
     });
-  }
-  if (
-    lower.includes("confirm you're not a bot") ||
-    lower.includes("confirm you’re not a bot") ||
-    lower.includes("not a bot")
-  ) {
-    const rateMessage =
-      capability.id === "youtube"
-        ? "YouTube is limiting automated requests from our extraction server. Relay cannot currently inspect this link."
-        : "The source platform temporarily challenged automated extraction from this server IP. Please wait and try again.";
-    return new AppError("RATE_LIMITED", rateMessage, 429, capability, diagOpts);
   }
   if (
     lower.includes("sign in") ||
@@ -650,6 +651,7 @@ export async function inspectWithYtDlp(
       ? !hasPlayableYtDlpFormats(parsed)
       : primaryError instanceof AppError &&
         primaryError.code !== "RATE_LIMITED" &&
+        primaryError.code !== "BOT_CHALLENGE" &&
         (isPrimaryTimeout ||
           primaryError.code === "EXTRACTION_FAILED" ||
           primaryError.code === "PROCESSING_FAILED" ||
@@ -688,7 +690,7 @@ export async function inspectWithYtDlp(
           "--remote-components",
           "ejs:github",
           "--extractor-args",
-          "youtube:player_client=android_vr,tv_simply,default",
+          "youtube:player_client=android_vr,default",
           "--",
           url,
         ];
@@ -705,7 +707,15 @@ export async function inspectWithYtDlp(
       }
     } catch (fallbackErr) {
       if (!parsed) {
-        if (isAppError(fallbackErr) && fallbackErr.code === "RATE_LIMITED") {
+        if (
+          isAppError(fallbackErr) &&
+          (fallbackErr.code === "RATE_LIMITED" ||
+            fallbackErr.code === "BOT_CHALLENGE" ||
+            fallbackErr.code === "VIDEO_UNAVAILABLE" ||
+            fallbackErr.code === "PRIVATE_CONTENT" ||
+            fallbackErr.code === "AUTH_REQUIRED" ||
+            fallbackErr.code === "UNSUPPORTED_MEDIA")
+        ) {
           throw fallbackErr;
         }
         throw primaryError ?? fallbackErr;
@@ -729,7 +739,7 @@ export async function inspectWithYtDlp(
 
   if (parsed.drm) {
     throw new AppError(
-      "DOWNLOAD_NOT_PERMITTED",
+      "UNSUPPORTED_MEDIA",
       "This media is protected by DRM and cannot be downloaded.",
       403,
       capability
@@ -738,7 +748,7 @@ export async function inspectWithYtDlp(
 
   if (parsed.is_live) {
     throw new AppError(
-      "DOWNLOAD_NOT_PERMITTED",
+      "UNSUPPORTED_MEDIA",
       "Active livestreams cannot be downloaded.",
       400,
       capability
@@ -852,18 +862,27 @@ export function buildYtDlpMetadata(params: {
       const note = (f.format_note || "").toLowerCase();
       if (note.includes("storyboard")) return false;
       if (typeof f.height === "number" && f.height > 0 && f.height < 100) return false;
-      if (f.vcodec === "none") return false;
+      if (f.vcodec === "none" || f.video_ext === "none") return false;
       const hasVideoCodec = Boolean(f.vcodec && f.vcodec !== "none");
       const hasVideoExt = Boolean(f.video_ext && f.video_ext !== "none");
       const hasVideoDims = typeof f.height === "number" && f.height >= 100;
       const container = normalizeVideoContainer(f.ext);
-      return (hasVideoCodec || hasVideoExt || hasVideoDims) && container !== "unknown";
+      const isUntaggedMuxedVideo =
+        (container === "mp4" || container === "mov" || container === "mkv") &&
+        !f.vcodec &&
+        !audioOnlyExts.has((f.ext || "").toLowerCase());
+      return (hasVideoCodec || hasVideoExt || hasVideoDims || isUntaggedMuxedVideo) && container !== "unknown";
     });
 
-    // Sort descending by height, then HTTPS over m3u8, then MP4/H264 preference, then progressive vs adaptive, then fps
+    // Sort descending by height, then HD vs SD tags, then HTTPS over m3u8, then MP4/H264 preference
     rawVideo.sort((a, b) => {
       const hDiff = (b.height || 0) - (a.height || 0);
       if (hDiff !== 0) return hDiff;
+      const aTag = (a.format_id || "").toLowerCase();
+      const bTag = (b.format_id || "").toLowerCase();
+      const aTagRank = aTag === "hd" ? 2 : aTag === "sd" ? 1 : 0;
+      const bTagRank = bTag === "hd" ? 2 : bTag === "sd" ? 1 : 0;
+      if (bTagRank !== aTagRank) return bTagRank - aTagRank;
       const aProto = a.protocol === "https" || a.protocol === "http" ? 2 : 0;
       const bProto = b.protocol === "https" || b.protocol === "http" ? 2 : 0;
       if (bProto !== aProto) return bProto - aProto;
@@ -884,7 +903,12 @@ export function buildYtDlpMetadata(params: {
       const container = normalizeVideoContainer(f.ext);
       if (container === "unknown") continue;
 
-      const hasAudio = Boolean(f.acodec && f.acodec !== "none");
+      const isUnknownProgressiveMuxed =
+        !f.vcodec &&
+        !f.acodec &&
+        f.audio_ext !== "none" &&
+        (container === "mp4" || container === "webm" || container === "mov");
+      const hasAudio = Boolean(f.acodec && f.acodec !== "none") || isUnknownProgressiveMuxed;
       const matchedAudio = hasAudio
         ? null
         : container === "mp4"
@@ -893,7 +917,7 @@ export function buildYtDlpMetadata(params: {
             ? bestAudioWebm || bestAudioAny || null
             : bestAudioAny || null;
 
-      const dedupeKey = `${height ?? "auto"}-${container}`;
+      const dedupeKey = `${height ?? f.format_id ?? "auto"}-${container}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
@@ -920,7 +944,15 @@ export function buildYtDlpMetadata(params: {
       }
 
       const formatId = matchedAudio ? `${f.format_id}+${matchedAudio.format_id}` : f.format_id!;
-      const label = height ? QUALITY_LABELS[height] || `${height}p` : "Best Quality";
+      const formatTag = (f.format_id || "").toLowerCase();
+      const label = height
+        ? QUALITY_LABELS[height] || `${height}p`
+        : formatTag === "hd"
+          ? "HD Quality"
+          : formatTag === "sd"
+            ? "SD Quality"
+            : "Best Quality";
+      const rankHeight = height ?? (formatTag === "hd" ? 720 : formatTag === "sd" ? 480 : 360);
 
       videoFormats.push({
         id: formatId,
@@ -930,17 +962,20 @@ export function buildYtDlpMetadata(params: {
         height,
         container,
         videoCodec: normalizeCodecName(f.vcodec),
-        audioCodec: hasAudio
-          ? normalizeCodecName(f.acodec)
-          : matchedAudio
-            ? normalizeCodecName(matchedAudio.acodec)
-            : null,
+        audioCodec:
+          f.acodec && f.acodec !== "none"
+            ? normalizeCodecName(f.acodec)
+            : matchedAudio
+              ? normalizeCodecName(matchedAudio.acodec)
+              : isUnknownProgressiveMuxed
+                ? "AAC"
+                : null,
         fps: f.fps ? Math.round(f.fps) : null,
         filesizeBytes: totalSize,
         filesizeEstimated: Boolean(totalSize && isEstimated),
         hasAudio: hasAudio || Boolean(matchedAudio),
         requiresMerge: !hasAudio && Boolean(matchedAudio),
-        qualityRank: (height ?? 720) * 10 + (container === "mp4" ? 5 : 1),
+        qualityRank: rankHeight * 10 + (container === "mp4" ? 5 : 1),
       });
     }
   }
@@ -1227,6 +1262,7 @@ export async function downloadWithYtDlp(
       capability.id === "youtube" &&
       !signal.aborted &&
       mappedErr.code !== "RATE_LIMITED" &&
+      mappedErr.code !== "BOT_CHALLENGE" &&
       (mappedErr.code === "EXTRACTION_FAILED" ||
         mappedErr.code === "ACCESS_RESTRICTED" ||
         (mappedErr.code === "VIDEO_UNAVAILABLE" &&
@@ -1271,10 +1307,7 @@ export async function downloadWithYtDlp(
   }
 
   const finalPath = path.join(config.tempDir, matched);
-  const stat = await fsp.stat(finalPath);
-  if (!fs.existsSync(finalPath) || stat.size === 0) {
-    throw new AppError("PROCESSING_FAILED", "Output file was empty.", 500, capability);
-  }
+  const verifiedSize = await validateDownloadedMediaFile(finalPath, capability);
 
   const actualExt = path.extname(matched).replace(/^\./, "").toLowerCase() || expectedExtension;
   const safeActualExt = assertSafeExtension(actualExt);
@@ -1298,6 +1331,6 @@ export async function downloadWithYtDlp(
                 : safeActualExt === "wav"
                   ? "audio/wav"
                   : expectedMime,
-    fileSizeBytes: stat.size,
+    fileSizeBytes: verifiedSize,
   };
 }

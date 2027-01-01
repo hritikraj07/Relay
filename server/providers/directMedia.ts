@@ -1,9 +1,5 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
-import { Readable } from "node:stream";
 import type {
   AudioFormatOption,
   MediaMetadata,
@@ -16,6 +12,10 @@ import { parseDurationSeconds } from "../utils/duration.js";
 import { AppError } from "../utils/errors.js";
 import { assertSafeExtension } from "../utils/filename.js";
 import { runSafeBinary } from "../utils/mediaTools.js";
+import {
+  streamHttpMediaToFile,
+  transcodeFileAudioWithFfmpeg,
+} from "../utils/streamDownload.js";
 import type { MediaProvider, PrepareDownloadParams, PreparedDownloadResult } from "./types.js";
 
 const DIRECT_VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v"]);
@@ -392,107 +392,51 @@ export const directMediaProvider: MediaProvider = {
     });
 
     const isTranscode = formatId.startsWith("transcode:");
-    const { response } = await safeFetch(normalizedUrl, {
-      timeoutMs: config.processTimeoutMs,
-      signal,
-    });
-
-    if (!response.ok || !response.body) {
-      throw new AppError("MEDIA_UNAVAILABLE", "Could not download the media file.", 502, this.capability);
-    }
-
-    const totalHeader = response.headers.get("content-length");
-    const totalBytes = totalHeader ? Number.parseInt(totalHeader, 10) : null;
-    if (totalBytes && totalBytes > config.maxFileSizeBytes) {
-      await response.body.cancel().catch(() => {});
-      throw new AppError("FILE_TOO_LARGE", "Media exceeds the configured maximum file size.", 413, this.capability);
-    }
-
-    const contentType = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
     const origExtRaw = formatId.startsWith("orig:")
       ? formatId.slice(5)
-      : MIME_TO_EXT[contentType] || getUrlExtension(new URL(normalizedUrl)) || "mp4";
+      : getUrlExtension(new URL(normalizedUrl)) || "mp4";
     const safeOrigExt = assertSafeExtension(origExtRaw);
 
     const rawPath = isTranscode
       ? `${outputBasePath}.source.${safeOrigExt}`
       : `${outputBasePath}.${safeOrigExt}`;
 
-    let downloadedBytes = 0;
-    const startMs = Date.now();
-    const reader = response.body.getReader();
-    const nodeStream = new Readable({
-      async read() {
-        try {
-          const { done, value } = await reader.read();
-          if (done) {
-            this.push(null);
-            return;
-          }
-          downloadedBytes += value.byteLength;
-          if (downloadedBytes > config.maxFileSizeBytes) {
-            this.destroy(new AppError("FILE_TOO_LARGE", "Media exceeds maximum allowed size.", 413));
-            return;
-          }
-          const elapsed = Math.max(0.25, (Date.now() - startMs) / 1000);
-          const speed = Math.round(downloadedBytes / elapsed);
-          const capPct = isTranscode ? 80 : 99;
-          const pct = totalBytes
-            ? Math.min(capPct, Math.round((downloadedBytes / totalBytes) * capPct))
-            : null;
-          const eta =
-            totalBytes && speed > 0 ? Math.max(0, Math.round((totalBytes - downloadedBytes) / speed)) : null;
-
-          onProgress({
-            status: "processing",
-            progressPercent: pct,
-            downloadedBytes,
-            totalBytes,
-            speedBytesPerSec: speed,
-            etaSeconds: eta,
-          });
-          this.push(Buffer.from(value));
-        } catch (err) {
-          this.destroy(err instanceof Error ? err : new Error("Stream error"));
-        }
-      },
+    const { bytesWritten, contentType } = await streamHttpMediaToFile({
+      url: normalizedUrl,
+      destPath: rawPath,
+      capability: this.capability,
+      signal,
+      progressCapPercent: isTranscode ? 80 : 99,
+      onProgress,
     });
 
-    try {
-      await pipeline(nodeStream, fs.createWriteStream(rawPath), { signal });
-    } catch (err) {
-      await fsp.rm(rawPath, { force: true }).catch(() => {});
-      if (signal.aborted) {
-        throw new AppError("CANCELLED", "Your download was cancelled.", 499, this.capability);
-      }
-      throw err;
-    }
-
     let finalPath = rawPath;
-    let finalExt = safeOrigExt;
+    let finalExt = assertSafeExtension(MIME_TO_EXT[contentType] || safeOrigExt);
+    let finalSize = bytesWritten;
+
+    if (!isTranscode && finalExt !== safeOrigExt) {
+      // Rename to match verified MIME extension if server served an extensionless URL
+      finalExt = safeOrigExt;
+    }
 
     if (isTranscode) {
       const [, targetExtRaw, bitrateRaw] = formatId.split(":");
       finalExt = assertSafeExtension(targetExtRaw || "mp3");
       finalPath = `${outputBasePath}.${finalExt}`;
-      const args = ["-y", "-i", rawPath, "-vn"];
-      if (finalExt !== "wav" && bitrateRaw && /^\d{2,3}$/.test(bitrateRaw)) {
-        args.push("-b:a", `${bitrateRaw}k`);
-      }
-      args.push(finalPath);
-
-      const ff = await runSafeBinary("ffmpeg", args, {
-        timeoutMs: config.processTimeoutMs,
+      const bitrateKbps =
+        finalExt !== "wav" && bitrateRaw && /^\d{2,3}$/.test(bitrateRaw)
+          ? `${bitrateRaw}k`
+          : undefined;
+      finalSize = await transcodeFileAudioWithFfmpeg({
+        sourcePath: rawPath,
+        destPath: finalPath,
+        targetExt: finalExt,
+        bitrateKbps,
+        capability: this.capability,
         signal,
       });
-      await fsp.rm(rawPath, { force: true }).catch(() => {});
-      if (ff.exitCode !== 0) {
-        await fsp.rm(finalPath, { force: true }).catch(() => {});
-        throw new AppError("PROCESSING_FAILED", "Audio conversion failed.", 500, this.capability);
-      }
     }
 
-    const stat = await fsp.stat(finalPath);
     return {
       filePath: finalPath,
       extension: finalExt,
@@ -508,7 +452,7 @@ export const directMediaProvider: MediaProvider = {
                 : finalExt === "mov"
                   ? "video/quicktime"
                   : "video/mp4",
-      fileSizeBytes: stat.size,
+      fileSizeBytes: finalSize,
     };
   },
 };

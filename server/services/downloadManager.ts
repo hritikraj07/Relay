@@ -70,10 +70,14 @@ export async function startDownloadJob(input: StartDownloadInput): Promise<Downl
     throw new AppError("FORMAT_UNAVAILABLE", "The selected audio format is no longer available.", 400);
   }
 
-  // Prevent duplicate active downloads for the same URL + format
-  const duplicate = jobStore.listAllInternalJobs().find(
-    (j) =>
-      j.sourceUrl === media!.sourceUrl &&
+  // Prevent duplicate active downloads for the same source/canonical URL + format
+  const duplicate = jobStore.listAllInternalJobs().find((j) => {
+    const existingNorm = jobStore.getMediaMetadata(j.mediaId)?.normalizedUrl;
+    const sameTarget =
+      j.sourceUrl === media!.sourceUrl ||
+      (existingNorm !== undefined && existingNorm === media!.normalizedUrl);
+    return (
+      sameTarget &&
       j.mediaKind === input.mediaKind &&
       j.formatId === input.formatId &&
       (j.status === "queued" ||
@@ -82,7 +86,8 @@ export async function startDownloadJob(input: StartDownloadInput): Promise<Downl
         j.status === "download_ready" ||
         j.status === "browser_saving" ||
         j.status === "downloading")
-  );
+    );
+  });
   if (duplicate) {
     return jobStore.toPublicJob(duplicate);
   }

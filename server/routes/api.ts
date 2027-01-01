@@ -11,6 +11,7 @@ import { getStorageInfo, purgeIdleTempFiles } from "../services/cleanup.js";
 import { buildNormalizedInspection } from "../services/normalizeInspection.js";
 import {
   getProviderDiagnostics,
+  getPublicHealthMetadata,
   getSystemHealthReport,
   testProviderConnection,
 } from "../services/diagnostics.js";
@@ -64,8 +65,13 @@ const uploadMiddleware = multer({
 
 export const apiRouter = Router();
 
-apiRouter.get("/health", (_req, res) => {
-  res.json({ ok: true, status: "healthy" });
+apiRouter.get("/health", async (_req, res, next) => {
+  try {
+    const health = await getPublicHealthMetadata();
+    res.json(health);
+  } catch (err) {
+    next(err);
+  }
 });
 
 apiRouter.get("/system/health", async (_req, res, next) => {

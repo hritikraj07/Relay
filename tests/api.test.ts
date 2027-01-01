@@ -11,10 +11,24 @@ describe("API endpoints and provider capability registry", () => {
   beforeAll(async () => {
     await instagramAuth.disconnect();
   });
-  it("returns healthy status", async () => {
+  it("returns healthy status with safe non-secret runtime version metadata", async () => {
     const res = await request(app).get("/api/health");
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true, status: "healthy" });
+    expect(res.body).toMatchObject({
+      ok: true,
+      status: "healthy",
+      appVersion: "1.0.0",
+    });
+    expect(
+      res.body.commitSha === null || typeof res.body.commitSha === "string"
+    ).toBe(true);
+    expect(
+      res.body.ytDlpVersion === null || typeof res.body.ytDlpVersion === "string"
+    ).toBe(true);
+    expect(typeof res.body.ffmpegAvailable).toBe("boolean");
+    const serialized = JSON.stringify(res.body);
+    expect(serialized).not.toContain("WORKER_AUTH_TOKEN");
+    expect(serialized).not.toContain("AUTH_ENCRYPTION_KEY");
   });
 
   it("exposes explicit provider capability registry", async () => {

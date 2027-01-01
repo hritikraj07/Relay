@@ -214,11 +214,20 @@ function sanitizeYtDlpStderr(stderr: string): string {
     .map((l) => l.trim())
     .filter(Boolean);
   const errorLines = lines.filter((l) => /^ERROR:/i.test(l));
-  const selected = (errorLines.length > 0 ? errorLines : lines.slice(-2)).join(" | ");
+  const diagnosticWarnings = lines.filter(
+    (l) =>
+      /^WARNING:/i.test(l) &&
+      /(timed out|timeout|http error|429|not a bot|failed to download|unable to|getaddrinfo|econnreset|econnrefused|ssl|player response)/i.test(
+        l
+      )
+  );
+  const selected = (
+    errorLines.length > 0 ? [...diagnosticWarnings.slice(-2), ...errorLines] : lines.slice(-3)
+  ).join(" | ");
   const redacted = redactUrl(selected)
     .replace(/(?:cookies?|authorization|token|secret)=[^\s;]+/gi, "[REDACTED]")
     .replace(/https?:\/\/\S+/gi, "[URL]");
-  return redacted.slice(0, 240);
+  return redacted.slice(0, 320);
 }
 
 function extractRetryAfterSeconds(stderr: string): number | undefined {
@@ -364,18 +373,14 @@ function mapYtDlpError(
     );
   }
   if (
-    lower.includes("not available on this app") ||
-    lower.includes("requested format is not available") ||
-    lower.includes("no video formats") ||
-    lower.includes("unable to extract") ||
-    lower.includes("player response") ||
-    lower.includes("nsig") ||
-    lower.includes("js challenge")
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("read operation timed out")
   ) {
     return new AppError(
-      "EXTRACTION_FAILED",
-      "Media extraction failed while retrieving stream formats from the source.",
-      502,
+      "EXTRACTION_TIMEOUT",
+      "Media extraction timed out while contacting the source.",
+      504,
       capability,
       diagOpts
     );
@@ -395,21 +400,14 @@ function mapYtDlpError(
       diagOpts
     );
   }
-  if (lower.includes("timed out") || lower.includes("timeout")) {
-    return new AppError(
-      "EXTRACTION_TIMEOUT",
-      "Media extraction timed out while contacting the source.",
-      504,
-      capability,
-      diagOpts
-    );
-  }
   if (
     lower.includes("getaddrinfo") ||
     lower.includes("enotfound") ||
     lower.includes("econnreset") ||
     lower.includes("econnrefused") ||
-    lower.includes("network")
+    lower.includes("network") ||
+    lower.includes("ssl:") ||
+    lower.includes("eof occurred in violation")
   ) {
     return new AppError(
       "NETWORK_ERROR",
@@ -439,6 +437,21 @@ function mapYtDlpError(
       capability,
       diagOpts
     );
+  }
+  if (
+    lower.includes("not available on this app") ||
+    lower.includes("requested format is not available") ||
+    lower.includes("no video formats") ||
+    lower.includes("unable to extract") ||
+    lower.includes("player response") ||
+    lower.includes("nsig") ||
+    lower.includes("js challenge")
+  ) {
+    const message =
+      lower.includes("player response") && capability.id === "youtube"
+        ? "The extractor could not parse a player response from YouTube. This usually indicates an upstream format change or an outdated worker yt-dlp build."
+        : "Media extraction failed while retrieving stream formats from the source.";
+    return new AppError("EXTRACTION_FAILED", message, 502, capability, diagOpts);
   }
   if (lower.includes("unable to download webpage")) {
     return new AppError(

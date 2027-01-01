@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -55,6 +56,83 @@ async function checkDirWritable(dirPath: string): Promise<boolean> {
     await fsp.rm(probe, { force: true }).catch(() => {});
     return false;
   }
+}
+
+export interface PublicHealthMetadata {
+  ok: true;
+  status: "healthy";
+  appVersion: string;
+  commitSha: string | null;
+  ytDlpVersion: string | null;
+  ffmpegAvailable: boolean;
+}
+
+const APP_VERSION: string = (() => {
+  try {
+    const pkgPath = path.resolve(process.cwd(), "package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    return typeof parsed.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : "1.0.0";
+  } catch {
+    return "1.0.0";
+  }
+})();
+
+const HEALTH_TOOL_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedHealthTools: {
+  expiresAt: number;
+  ytDlpVersion: string | null;
+  ffmpegAvailable: boolean;
+} | null = null;
+let pendingHealthTools: Promise<{ ytDlpVersion: string | null; ffmpegAvailable: boolean }> | null = null;
+
+async function getCachedHealthTools(): Promise<{
+  ytDlpVersion: string | null;
+  ffmpegAvailable: boolean;
+}> {
+  if (cachedHealthTools && cachedHealthTools.expiresAt > Date.now()) {
+    return {
+      ytDlpVersion: cachedHealthTools.ytDlpVersion,
+      ffmpegAvailable: cachedHealthTools.ffmpegAvailable,
+    };
+  }
+  if (!pendingHealthTools) {
+    pendingHealthTools = Promise.all([checkBinary("yt-dlp"), checkBinary("ffmpeg")])
+      .then(([ytDlp, ffmpeg]) => {
+        const result = {
+          ytDlpVersion: ytDlp.version,
+          ffmpegAvailable: ffmpeg.available,
+        };
+        cachedHealthTools = {
+          ...result,
+          expiresAt: Date.now() + HEALTH_TOOL_CACHE_TTL_MS,
+        };
+        return result;
+      })
+      .finally(() => {
+        pendingHealthTools = null;
+      });
+  }
+  return pendingHealthTools;
+}
+
+export async function getPublicHealthMetadata(): Promise<PublicHealthMetadata> {
+  const tools = await getCachedHealthTools();
+  const rawCommit =
+    process.env.RENDER_GIT_COMMIT ||
+    process.env.VERCEL_GIT_COMMIT_SHA ||
+    process.env.SOURCE_VERSION ||
+    "";
+  const commitSha = rawCommit.trim() ? rawCommit.trim().slice(0, 12) : null;
+  return {
+    ok: true,
+    status: "healthy",
+    appVersion: APP_VERSION,
+    commitSha,
+    ytDlpVersion: tools.ytDlpVersion,
+    ffmpegAvailable: tools.ffmpegAvailable,
+  };
 }
 
 export async function getSystemHealthReport(): Promise<SystemHealthReport> {

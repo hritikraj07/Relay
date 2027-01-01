@@ -1073,4 +1073,84 @@ describe("Relay comprehensive regression suite", () => {
     await expect(validateDownloadedMediaFile(validMp4Path)).resolves.toBe(24);
     await fsp.rm(validMp4Path, { force: true });
   });
+
+  it("25. distinguishes underlying timeout, 429, bot-challenge, and network errors from generic player-response failures", async () => {
+    const cases: Array<{
+      id: string;
+      stderr: string;
+      expectedStatus: number;
+      expectedCode: string;
+      expectDiagnosticSubstring: string;
+    }> = [
+      {
+        id: "EH00Ert_Xq1",
+        stderr: [
+          "WARNING: [youtube] EH00Ert_Xq1: Failed to download API page: The read operation timed out",
+          "ERROR: [youtube] EH00Ert_Xq1: Failed to extract any player response.",
+        ].join("\n"),
+        expectedStatus: 504,
+        expectedCode: "EXTRACTION_TIMEOUT",
+        expectDiagnosticSubstring: "timed out",
+      },
+      {
+        id: "EH00Ert_Xq2",
+        stderr: [
+          "WARNING: [youtube] EH00Ert_Xq2: Failed to download API page: HTTP Error 429: Too Many Requests",
+          "ERROR: [youtube] EH00Ert_Xq2: Failed to extract any player response.",
+        ].join("\n"),
+        expectedStatus: 429,
+        expectedCode: "RATE_LIMITED",
+        expectDiagnosticSubstring: "HTTP Error 429",
+      },
+      {
+        id: "EH00Ert_Xq3",
+        stderr: [
+          "WARNING: [youtube] EH00Ert_Xq3: Sign in to confirm you're not a bot",
+          "ERROR: [youtube] EH00Ert_Xq3: Failed to extract any player response.",
+        ].join("\n"),
+        expectedStatus: 429,
+        expectedCode: "BOT_CHALLENGE",
+        expectDiagnosticSubstring: "not a bot",
+      },
+      {
+        id: "EH00Ert_Xq4",
+        stderr: [
+          "WARNING: [youtube] EH00Ert_Xq4: Unable to download API page: ECONNRESET",
+          "ERROR: [youtube] EH00Ert_Xq4: Failed to extract any player response.",
+        ].join("\n"),
+        expectedStatus: 502,
+        expectedCode: "NETWORK_ERROR",
+        expectDiagnosticSubstring: "ECONNRESET",
+      },
+      {
+        id: "EH00Ert_Xq0",
+        stderr: "ERROR: [youtube] EH00Ert_Xq0: Failed to extract any player response.",
+        expectedStatus: 502,
+        expectedCode: "EXTRACTION_FAILED",
+        expectDiagnosticSubstring: "Failed to extract any player response",
+      },
+    ];
+
+    for (const tc of cases) {
+      clearInspectionCache();
+      const spy = vi.spyOn(mediaTools, "runSafeBinary").mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "",
+        stderr: tc.stderr,
+      });
+      try {
+        const res = await request(app)
+          .post("/api/inspect")
+          .set("X-Forwarded-For", "198.51.100.25")
+          .send({ url: `https://www.youtube.com/watch?v=${tc.id}` });
+        expect(res.status).toBe(tc.expectedStatus);
+        expect(res.body.code).toBe(tc.expectedCode);
+        expect(res.body.diagnosticDetail).toContain(tc.expectDiagnosticSubstring);
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+        clearInspectionCache();
+      }
+    }
+  });
 });

@@ -118,6 +118,9 @@ interface ProviderRuntimeState {
   cooldownUntilMs: number;
   lastRateLimitCode?: "RATE_LIMITED" | "BOT_CHALLENGE";
   lastRateLimitDiagnostic?: string;
+  lastSuccessAt: number | null;
+  lastFailureAt: number | null;
+  lastFailureCode?: string;
   durationHistoryMs: number[];
 }
 
@@ -133,6 +136,8 @@ function getState(providerId: ProviderId): ProviderRuntimeState {
       queue: [],
       consecutiveRateLimits: 0,
       cooldownUntilMs: 0,
+      lastSuccessAt: null,
+      lastFailureAt: null,
       durationHistoryMs: [],
     };
     states.set(providerId, state);
@@ -222,6 +227,8 @@ export function recordProviderRateLimit(
   const cooldownMs = Math.max(computedMs, requestedMs);
   state.cooldownUntilMs = Math.max(state.cooldownUntilMs, Date.now() + cooldownMs);
   state.lastRateLimitCode = options?.code ?? state.lastRateLimitCode ?? "RATE_LIMITED";
+  state.lastFailureAt = Date.now();
+  state.lastFailureCode = state.lastRateLimitCode;
   if (options?.diagnosticDetail) {
     state.lastRateLimitDiagnostic = options.diagnosticDetail;
   }
@@ -240,12 +247,35 @@ export function recordProviderRateLimit(
   return { retryAfterSeconds, retryAt };
 }
 
+export function recordProviderFailure(providerId: ProviderId, code: string): void {
+  const state = getState(providerId);
+  state.lastFailureAt = Date.now();
+  state.lastFailureCode = code;
+}
+
+export function getProviderAvailabilitySnapshot(providerId: ProviderId): {
+  lastSuccessAt: number | null;
+  lastFailureAt: number | null;
+  lastFailureCode: string | null;
+  cooldown: CooldownStatus;
+} {
+  const state = getState(providerId);
+  return {
+    lastSuccessAt: state.lastSuccessAt,
+    lastFailureAt: state.lastFailureAt,
+    lastFailureCode: state.lastFailureCode ?? null,
+    cooldown: getProviderCooldownState(providerId),
+  };
+}
+
 export function recordProviderSuccess(providerId: ProviderId, durationMs: number): void {
   const state = getState(providerId);
   state.consecutiveRateLimits = 0;
   state.cooldownUntilMs = 0;
   state.lastRateLimitCode = undefined;
   state.lastRateLimitDiagnostic = undefined;
+  state.lastFailureCode = undefined;
+  state.lastSuccessAt = Date.now();
 
   if (Number.isFinite(durationMs) && durationMs > 0 && durationMs <= 60_000) {
     state.durationHistoryMs.push(Math.round(durationMs));

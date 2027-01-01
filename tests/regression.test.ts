@@ -956,12 +956,14 @@ describe("Relay comprehensive regression suite", () => {
     const { validateDownloadedMediaFile } = await import("../server/utils/streamDownload.js");
 
     // 1. BOT_CHALLENGE surfaces 429 BOT_CHALLENGE cleanly in a single subprocess call
+    //    and strips cookie-related CLI suggestions from user-visible diagnostics
     const botSpy = vi
       .spyOn(mediaTools, "runSafeBinary")
       .mockResolvedValueOnce({
         exitCode: 1,
         stdout: "",
-        stderr: "ERROR: [youtube] zzzzzzzzzz1: Sign in to confirm you're not a bot.",
+        stderr:
+          "ERROR: [youtube] zzzzzzzzzz1: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp for how to manually pass cookies",
       });
     try {
       const res = await request(app)
@@ -969,6 +971,9 @@ describe("Relay comprehensive regression suite", () => {
         .send({ url: "https://www.youtube.com/watch?v=zzzzzzzzzz1" });
       expect(res.status).toBe(429);
       expect(res.body.code).toBe("BOT_CHALLENGE");
+      expect(res.body.diagnosticDetail).toContain("Sign in to confirm you're not a bot");
+      expect(res.body.diagnosticDetail).not.toContain("--cookies");
+      expect(res.body.diagnosticDetail).not.toContain("manually pass cookies");
       expect(botSpy).toHaveBeenCalledTimes(1);
     } finally {
       botSpy.mockRestore();

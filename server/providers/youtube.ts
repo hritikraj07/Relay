@@ -72,11 +72,11 @@ export const youtubeProvider: MediaProvider = {
     authRequired: "optional_api_key",
     downloadMethods: [
       "Public non-DRM media stream resolution (yt-dlp + FFmpeg)",
-      "Optional official YouTube Data API v3 metadata (YOUTUBE_API_KEY)",
+      "Optional official YouTube Data API v3 metadata (snippet only; does not provide video streams)",
       "Official Google Takeout archive for your own uploaded videos",
     ],
     restrictions:
-      "Supports public, non-DRM, non-age-restricted single videos, Shorts, and clips. Server extraction may be temporarily limited by YouTube bot checks; use Google Takeout for your own uploaded videos. Private, members-only, paywalled, and active livestreams are rejected.",
+      "Supports public, non-DRM single videos, Shorts, and clips when permitted by YouTube. Hosted server IPs may receive bot/rate checks where Google Takeout remains available for your own uploads. YOUTUBE_API_KEY provides snippet metadata only and never provides stream downloads.",
     officialRoute: {
       label: "Google Takeout (download your own uploads)",
       url: "https://takeout.google.com/",

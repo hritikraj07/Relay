@@ -23,6 +23,7 @@ import {
   buildRateLimitError,
   getProviderCooldownState,
   getProviderEtaEstimate,
+  recordProviderFailure,
   recordProviderRateLimit,
   recordProviderSuccess,
   resetProviderRequestStates,
@@ -382,6 +383,9 @@ export async function inspectMediaUrl(
                       capabilityStatus: err.capabilityStatus,
                     }
                   );
+                }
+                if (isAppError(err)) {
+                  recordProviderFailure(providerId, err.code);
                 }
                 throw err;
               }

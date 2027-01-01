@@ -1,6 +1,7 @@
 import request from "supertest";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "../server/index.js";
+import { clearInspectionCache } from "../server/providers/registry.js";
 import { instagramAuth } from "../server/services/instagramAuth.js";
 import * as mediaTools from "../server/utils/mediaTools.js";
 import { filterValidMethodAttempts } from "../src/components/TechnicalDetailsDisclosure.js";
@@ -152,13 +153,14 @@ describe("API endpoints and provider capability registry", () => {
       expect(sysRes.body.system.tools.ffmpeg.available).toBe(true);
       expect(sysRes.body.system.tools.ffprobe.available).toBe(true);
 
-      const diagRes = await request(app).get("/api/providers/diagnostics");
-      expect(diagRes.status).toBe(200);
-      const rawJson = JSON.stringify(diagRes.body);
+      clearInspectionCache();
+      const diagBeforeCheck = await request(app).get("/api/providers/diagnostics");
+      expect(diagBeforeCheck.status).toBe(200);
+      const rawJson = JSON.stringify(diagBeforeCheck.body);
       expect(rawJson).not.toContain("SUPER_SECRET_REDDIT_VALUE");
       expect(rawJson).not.toContain("SUPER_SECRET_VIMEO_TOKEN");
 
-      const ids = (diagRes.body.providers as Array<{ id: string }>).map((p) => p.id);
+      const ids = (diagBeforeCheck.body.providers as Array<{ id: string }>).map((p) => p.id);
       expect(ids).toEqual(
         expect.arrayContaining([
           "youtube",
@@ -171,12 +173,101 @@ describe("API endpoints and provider capability registry", () => {
         ])
       );
 
-      const vimeoDiag = diagRes.body.providers.find((p: { id: string }) => p.id === "vimeo");
+      // Must NOT mark YouTube "ready" merely because worker /api/health tools exist
+      const ytUnverified = diagBeforeCheck.body.providers.find(
+        (p: { id: string }) => p.id === "youtube"
+      );
+      expect(ytUnverified.status).toBe("temporarily_unavailable");
+      expect(ytUnverified.backendAvailable).toBe(false);
+
+      const vimeoDiag = diagBeforeCheck.body.providers.find((p: { id: string }) => p.id === "vimeo");
       expect(vimeoDiag.requiredEnvVars[0].configured).toBe(true);
 
-      const testYtRes = await request(app).post("/api/providers/youtube/test");
-      expect(testYtRes.status).toBe(200);
-      expect(testYtRes.body.result.ok).toBe(true);
+      // Mocking yt-dlp binary check + live probe without hitting network
+      const binSpy = vi
+        .spyOn(mediaTools, "runSafeBinary")
+        .mockImplementation(async (binary, args) => {
+          if (binary === "yt-dlp" && args.includes("--version")) {
+            return { exitCode: 0, stdout: "2026.12.12\n", stderr: "" };
+          }
+          if (binary === "ffmpeg" || binary === "ffprobe") {
+            return { exitCode: 0, stdout: `${binary} version 7.0\n`, stderr: "" };
+          }
+          if (binary === "gallery-dl") {
+            return { exitCode: 0, stdout: "1.29.0\n", stderr: "" };
+          }
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr:
+              "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+          };
+        });
+
+      try {
+        // 1. Live YouTube BOT_CHALLENGE marks test as temporarily_unavailable and strips cookie CLI hints
+        const botTestRes = await request(app).post("/api/providers/youtube/test");
+        expect(botTestRes.status).toBe(200);
+        expect(botTestRes.body.result.ok).toBe(false);
+        expect(botTestRes.body.result.status).toBe("temporarily_unavailable");
+        expect(JSON.stringify(botTestRes.body.result)).not.toContain("--cookies");
+
+        // 2. Subsequent test during cooldown does NOT spawn another YouTube probe
+        const probeCallsBefore = binSpy.mock.calls.filter(
+          ([bin, a]) => bin === "yt-dlp" && !a.includes("--version")
+        ).length;
+        const cooldownTestRes = await request(app).post("/api/providers/youtube/test");
+        expect(cooldownTestRes.status).toBe(200);
+        expect(cooldownTestRes.body.result.status).toBe("temporarily_unavailable");
+        const probeCallsAfter = binSpy.mock.calls.filter(
+          ([bin, a]) => bin === "yt-dlp" && !a.includes("--version")
+        ).length;
+        expect(probeCallsAfter).toBe(probeCallsBefore);
+
+        // 3. When permitted check succeeds after cooldown reset, YouTube reports connected/ready
+        clearInspectionCache();
+        binSpy.mockImplementation(async (binary, args) => {
+          if (binary === "yt-dlp" && args.includes("--version")) {
+            return { exitCode: 0, stdout: "2026.12.12\n", stderr: "" };
+          }
+          if (binary === "ffmpeg" || binary === "ffprobe") {
+            return { exitCode: 0, stdout: `${binary} version 7.0\n`, stderr: "" };
+          }
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              id: "jNQXAC9IVRw",
+              title: "Me at the zoo",
+              duration: 19,
+              formats: [
+                {
+                  format_id: "18",
+                  ext: "mp4",
+                  vcodec: "avc1",
+                  acodec: "mp4a",
+                  width: 640,
+                  height: 360,
+                },
+              ],
+            }),
+          };
+        });
+
+        const testYtRes = await request(app).post("/api/providers/youtube/test");
+        expect(testYtRes.status).toBe(200);
+        expect(testYtRes.body.result.ok).toBe(true);
+        expect(testYtRes.body.result.status).toBe("connected");
+
+        const diagAfterCheck = await request(app).get("/api/providers/diagnostics");
+        const ytVerified = diagAfterCheck.body.providers.find(
+          (p: { id: string }) => p.id === "youtube"
+        );
+        expect(ytVerified.status).toBe("ready");
+      } finally {
+        binSpy.mockRestore();
+        clearInspectionCache();
+      }
 
       const testUnknownRes = await request(app).post("/api/providers/does-not-exist/test");
       expect(testUnknownRes.status).toBe(404);

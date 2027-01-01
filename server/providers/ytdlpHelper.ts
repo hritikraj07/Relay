@@ -225,8 +225,13 @@ function sanitizeYtDlpStderr(stderr: string): string {
     errorLines.length > 0 ? [...diagnosticWarnings.slice(-2), ...errorLines] : lines.slice(-3)
   ).join(" | ");
   const redacted = redactUrl(selected)
-    .replace(/(?:cookies?|authorization|token|secret)=[^\s;]+/gi, "[REDACTED]")
-    .replace(/https?:\/\/\S+/gi, "[URL]");
+    .replace(/(?:cookies?|authorization|token|secret|session)=[^\s;]+/gi, "[REDACTED]")
+    .replace(/https?:\/\/\S+/gi, "[URL]")
+    .replace(/\bUse\s+--cookies(?:-from-browser)?[^.!?\n]*[.!?]?/gi, "")
+    .replace(/\bAlso see\s+(?:\[URL\]|https?:\/\/\S+)\s+for tips on[^.!?\n]*cookies[^.!?\n]*[.!?]?/gi, "")
+    .replace(/\bSee\s+(?:\[URL\]|https?:\/\/\S+)\s+for how to manually pass cookies[^.!?\n]*[.!?]?/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
   return redacted.slice(0, 320);
 }
 

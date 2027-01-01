@@ -12,8 +12,16 @@ import type {
 } from "../../shared/types.js";
 import { config } from "../config/env.js";
 import { getAllProviderCapabilities, getProviderById } from "../providers/registry.js";
+import {
+  getProviderAvailabilitySnapshot,
+  getProviderCooldownState,
+  recordProviderFailure,
+  recordProviderRateLimit,
+  recordProviderSuccess,
+} from "../providers/requestManager.js";
+import { inspectWithYtDlp } from "../providers/ytdlpHelper.js";
 import { safeFetch } from "../security/ssrf.js";
-import { AppError } from "../utils/errors.js";
+import { AppError, isAppError } from "../utils/errors.js";
 import { resolveBinaryPath, runSafeBinary, type MediaBinaryName } from "../utils/mediaTools.js";
 import { getStorageInfo } from "./cleanup.js";
 import { instagramAuth } from "./instagramAuth.js";
@@ -193,13 +201,25 @@ export async function getProviderDiagnostics(): Promise<ProviderDiagnosticReport
   const hasYoutubeKey = Boolean(config.youtubeApiKey);
   const hasSoundCloudId = Boolean(config.soundcloudClientId);
 
+  const ytSnapshot = getProviderAvailabilitySnapshot("youtube");
+  const ytBlocked =
+    ytSnapshot.cooldown.active ||
+    ytSnapshot.lastFailureCode === "BOT_CHALLENGE" ||
+    ytSnapshot.lastFailureCode === "RATE_LIMITED";
+  const ytVerified = ytDlp.available && !ytBlocked && ytSnapshot.lastSuccessAt !== null;
+  const ytStatus: ProviderDiagnosticReport["status"] = !ytDlp.available
+    ? "missing_dependency"
+    : ytVerified
+      ? "ready"
+      : "temporarily_unavailable";
+
   const reports: ProviderDiagnosticReport[] = [
     {
       id: "youtube",
       name: "YouTube",
       urlDetectionSupported: true,
-      backendAvailable: ytDlp.available,
-      status: ytDlp.available && ffmpeg.available ? "ready" : "missing_dependency",
+      backendAvailable: ytVerified,
+      status: ytStatus,
       requiredDependencies: [
         { name: "yt-dlp", available: ytDlp.available },
         { name: "FFmpeg (adaptive merge & MP3 extraction)", available: ffmpeg.available },
@@ -207,28 +227,37 @@ export async function getProviderDiagnostics(): Promise<ProviderDiagnosticReport
       requiredEnvVars: [
         {
           envVar: "YOUTUBE_API_KEY",
-          requiredFor: "Optional YouTube Data API v3 snippet enrichment",
+          requiredFor: "Optional official Data API v3 snippet metadata only (does not provide streams)",
           configured: hasYoutubeKey,
           required: false,
         },
       ],
       capabilities: {
-        metadata: ytDlp.available,
-        formats: ytDlp.available,
-        download: ytDlp.available,
-        audioExtraction: ytDlp.available && ffmpeg.available,
+        metadata: ytVerified || hasYoutubeKey,
+        formats: ytVerified,
+        download: ytVerified,
+        audioExtraction: ytVerified && ffmpeg.available,
       },
       unavailableReasons: [
         ...(!ytDlp.available ? ["yt-dlp binary is not available on the server PATH."] : []),
+        ...(ytDlp.available && ytBlocked
+          ? ["YouTube is temporarily limiting automated requests from this extraction server IP; Google Takeout import remains available for your own uploads."]
+          : ytDlp.available && !ytVerified
+            ? ["Live YouTube extraction has not passed a permitted check on this running worker yet; binaries alone do not indicate YouTube availability."]
+            : []),
         ...(!ffmpeg.available ? ["FFmpeg is missing; adaptive 1080p+ merging and MP3 conversion are unavailable."] : []),
         "Private, members-only, paywalled, DRM-protected, and active livestream URLs are not permitted.",
       ],
       setupInstructions:
-        "Works out of the box with yt-dlp and FFmpeg. Optionally set YOUTUBE_API_KEY in .env for official snippet enrichment.",
+        "Requires yt-dlp and FFmpeg on an unblocked server IP for public streams. Optional YOUTUBE_API_KEY enriches metadata snippets only and cannot download video streams; use Google Takeout for your own uploads.",
       testable: true,
-      connectionSummary: ytDlp.available
-        ? `Ready (${ytDlp.version})${hasYoutubeKey ? " + API key configured" : ""}`
-        : "Missing yt-dlp dependency",
+      connectionSummary: !ytDlp.available
+        ? "Missing yt-dlp dependency"
+        : ytBlocked
+          ? "Temporarily unavailable on this server (YouTube bot/rate limit); Google Takeout available"
+          : ytVerified
+            ? `Verified (${ytDlp.version})${hasYoutubeKey ? " + Data API metadata key configured" : ""}`
+            : `Unverified on this server (run Test connection; ${hasYoutubeKey ? "Data API metadata key configured" : "Google Takeout available"})`,
     },
     {
       id: "vimeo",
@@ -533,35 +562,109 @@ export async function testProviderConnection(
   const checkedAt = new Date().toISOString();
 
   if (provider.capability.id === "youtube") {
+    const cooldown = getProviderCooldownState("youtube");
+    if (cooldown.active) {
+      return {
+        providerId: "youtube",
+        ok: false,
+        status: "temporarily_unavailable",
+        checkedAt,
+        summary: `YouTube is temporarily unavailable on this server (${cooldown.code}; retry cooldown ${cooldown.retryAfterSeconds}s remaining). Waiting does not guarantee availability.`,
+        details: [
+          `Cooldown active until ${cooldown.retryAt || "shortly"} (${cooldown.code})`,
+          ...(cooldown.diagnosticDetail ? [cooldown.diagnosticDetail] : []),
+          "Official Google Takeout import remains available for your own uploads.",
+        ],
+      };
+    }
+
     const [ytDlp, ffmpeg] = await Promise.all([checkBinary("yt-dlp"), checkBinary("ffmpeg")]);
     const details: string[] = [];
-    if (ytDlp.available) details.push(`yt-dlp ${ytDlp.version} ready`);
+    if (ytDlp.available) details.push(`yt-dlp ${ytDlp.version} installed`);
     else details.push(`yt-dlp unavailable: ${ytDlp.error || "not found"}`);
-    if (ffmpeg.available) details.push(`ffmpeg available`);
+    if (ffmpeg.available) details.push("ffmpeg available");
     else details.push("ffmpeg missing (muxing/MP3 limited)");
 
-    let apiOk: boolean | null = null;
     if (config.youtubeApiKey) {
       try {
         const apiUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=jNQXAC9IVRw&key=${encodeURIComponent(config.youtubeApiKey)}`;
         const { response } = await safeFetch(apiUrl, { timeoutMs: 8000, signal });
-        apiOk = response.ok;
-        details.push(response.ok ? "YOUTUBE_API_KEY verified against googleapis.com" : `YouTube Data API returned HTTP ${response.status}`);
+        details.push(
+          response.ok
+            ? "YOUTUBE_API_KEY verified for permitted metadata only (does not provide video streams)"
+            : `YouTube Data API returned HTTP ${response.status} (metadata only)`
+        );
       } catch {
-        apiOk = false;
-        details.push("Could not reach googleapis.com");
+        details.push("Could not reach googleapis.com (metadata API only)");
       }
     }
 
-    const ok = ytDlp.available && (apiOk !== false);
-    return {
-      providerId: "youtube",
-      ok,
-      status: ok ? (ffmpeg.available ? "connected" : "partial") : "failed",
-      checkedAt,
-      summary: ok ? "YouTube extraction tools responded cleanly." : "YouTube tool or API check failed.",
-      details,
-    };
+    if (!ytDlp.available) {
+      recordProviderFailure("youtube", "BINARY_UNAVAILABLE");
+      return {
+        providerId: "youtube",
+        ok: false,
+        status: "failed",
+        checkedAt,
+        summary: "YouTube extraction binary (yt-dlp) is missing on the server.",
+        details,
+      };
+    }
+
+    const probeStartedAt = Date.now();
+    try {
+      await inspectWithYtDlp(
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        provider.capability,
+        signal
+      );
+      const elapsedMs = Date.now() - probeStartedAt;
+      recordProviderSuccess("youtube", elapsedMs);
+      details.push(`Permitted public YouTube check succeeded in ${elapsedMs} ms`);
+      return {
+        providerId: "youtube",
+        ok: true,
+        status: ffmpeg.available ? "connected" : "partial",
+        checkedAt,
+        summary: "Permitted public YouTube check succeeded from this server.",
+        details,
+      };
+    } catch (err) {
+      if (
+        isAppError(err) &&
+        (err.code === "BOT_CHALLENGE" || err.code === "RATE_LIMITED")
+      ) {
+        const recorded = recordProviderRateLimit("youtube", {
+          code: err.code,
+          retryAfterSeconds: err.retryAfterSeconds,
+          diagnosticDetail: err.diagnosticDetail,
+        });
+        details.push(err.diagnosticDetail || err.message);
+        details.push(`Cooldown set for ${recorded.retryAfterSeconds}s`);
+        return {
+          providerId: "youtube",
+          ok: false,
+          status: "temporarily_unavailable",
+          checkedAt,
+          summary:
+            "YouTube challenged automated requests from this server IP. Google Takeout import remains available for your own uploads.",
+          details,
+        };
+      }
+      const code = isAppError(err) ? err.code : "EXTRACTION_FAILED";
+      recordProviderFailure("youtube", code);
+      details.push(
+        isAppError(err) ? err.diagnosticDetail || err.message : "Live check failed."
+      );
+      return {
+        providerId: "youtube",
+        ok: false,
+        status: "failed",
+        checkedAt,
+        summary: isAppError(err) ? err.message : "Live YouTube check failed.",
+        details,
+      };
+    }
   }
 
   if (provider.capability.id === "vimeo") {

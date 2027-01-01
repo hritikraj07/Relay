@@ -23,6 +23,7 @@ const STATUS_BADGES: Record<
 > = {
   ready: { label: "Ready", variant: "success" },
   partial_needs_config: { label: "Needs configuration", variant: "warning" },
+  temporarily_unavailable: { label: "Temporarily unavailable", variant: "warning" },
   missing_dependency: { label: "Missing tool", variant: "destructive" },
   restricted: { label: "Restricted", variant: "neutral" },
 };
@@ -33,6 +34,7 @@ const TEST_BADGES: Record<
 > = {
   connected: { label: "Verified", variant: "success" },
   partial: { label: "Partial", variant: "warning" },
+  temporarily_unavailable: { label: "Temporarily unavailable", variant: "warning" },
   missing_credentials: { label: "Missing credentials", variant: "warning" },
   failed: { label: "Failed", variant: "destructive" },
 };

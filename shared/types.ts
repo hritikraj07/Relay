@@ -469,6 +469,7 @@ export interface CredentialStatusItem {
 export type ProviderOperationalStatus =
   | "ready"
   | "partial_needs_config"
+  | "temporarily_unavailable"
   | "missing_dependency"
   | "restricted";
 
@@ -495,7 +496,7 @@ export interface ProviderDiagnosticReport {
 export interface ProviderTestResult {
   providerId: ProviderId;
   ok: boolean;
-  status: "connected" | "partial" | "missing_credentials" | "failed";
+  status: "connected" | "partial" | "temporarily_unavailable" | "missing_credentials" | "failed";
   checkedAt: string;
   summary: string;
   details: string[];

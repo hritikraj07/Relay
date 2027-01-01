@@ -110,7 +110,15 @@ function terminateProcessTree(child: ChildProcess): void {
       windowsHide: true,
     });
   } else {
-    child.kill("SIGTERM");
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore if already exited
+      }
+    }
   }
 }
 
@@ -125,6 +133,7 @@ export function runSafeBinary(
     const child = spawn(command, args, {
       shell: false,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
 

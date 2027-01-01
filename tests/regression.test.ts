@@ -736,9 +736,48 @@ describe("Relay comprehensive regression suite", () => {
       imageOnlySpy.mockRestore();
     }
 
-    // g) yt-dlp timeout -> EXTRACTION_TIMEOUT (504)
+    // g) yt-dlp timeout -> recovers via fast android_vr,tv_simply fallback if fallback succeeds,
+    //    and returns EXTRACTION_TIMEOUT (504) only if both primary and fallback time out
     clearInspectionCache();
     const { AppError } = await import("../server/utils/errors.js");
+    const timeoutRecoverSpy = vi
+      .spyOn(mediaTools, "runSafeBinary")
+      .mockRejectedValueOnce(new AppError("TIMEOUT", "Processing timed out.", 504))
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          id: "3JZ_D3ELwOQ",
+          title: "Recovered From Primary Timeout",
+          duration: 60,
+          formats: [
+            {
+              format_id: "18",
+              ext: "mp4",
+              vcodec: "avc1.42001E",
+              acodec: "mp4a.40.2",
+              width: 640,
+              height: 360,
+              filesize: 1_200_000,
+            },
+          ],
+        }),
+      });
+    try {
+      const recoveredTimeoutRes = await request(app)
+        .post("/api/inspect")
+        .send({ url: "https://www.youtube.com/watch?v=3JZ_D3ELwOQ" });
+      expect(recoveredTimeoutRes.status).toBe(200);
+      expect(recoveredTimeoutRes.body.media.title).toBe("Recovered From Primary Timeout");
+      expect(timeoutRecoverSpy).toHaveBeenCalledTimes(2);
+      const fallbackArgs = timeoutRecoverSpy.mock.calls[1][1];
+      expect(fallbackArgs).toContain("youtube:player_client=android_vr,tv_simply");
+      expect(fallbackArgs).not.toContain("--remote-components");
+    } finally {
+      timeoutRecoverSpy.mockRestore();
+    }
+
+    clearInspectionCache();
     const timeoutSpy = vi
       .spyOn(mediaTools, "runSafeBinary")
       .mockRejectedValue(new AppError("TIMEOUT", "Processing timed out.", 504));

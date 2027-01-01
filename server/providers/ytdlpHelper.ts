@@ -577,32 +577,51 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function getYtDlpCacheDir(): string | null {
+  try {
+    const dir = path.join(config.dataDir, "yt-dlp-cache");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
 export async function inspectWithYtDlp(
   url: string,
   capability: ProviderCapability,
   signal?: AbortSignal,
   onStage?: (stage: ProcessingState, detail?: string) => void
 ): Promise<YtDlpInfoJson> {
-  const totalBudgetMs = Math.min(config.metadataTimeoutMs, 35_000);
+  const totalBudgetMs =
+    capability.id === "youtube"
+      ? Math.min(Math.max(config.metadataTimeoutMs, 46_000), 48_000)
+      : Math.min(config.metadataTimeoutMs, 40_000);
   const startedAt = Date.now();
+  const cacheDir = getYtDlpCacheDir();
   const baseArgs = [
     "--dump-single-json",
     "--no-playlist",
     "--no-warnings",
     "--skip-download",
+    "--no-check-formats",
     "--js-runtimes",
     "node",
     "--socket-timeout",
     "10",
+    ...(cacheDir ? ["--cache-dir", cacheDir] : []),
   ];
 
-  // Use bundled yt-dlp-ejs first (avoids ~6s GitHub network check on every request);
-  // fall back to --remote-components ejs:github + alternate player clients only if needed.
-  const primaryArgs = [...baseArgs, "--", url];
+  // For YouTube, prefer tv_samsung + android_vr with persistent player-JS cache
+  // (avoids slower visionos HLS probing while keeping HD adaptive + progressive formats).
+  const primaryArgs =
+    capability.id === "youtube"
+      ? [...baseArgs, "--extractor-args", "youtube:player_client=tv_samsung,android_vr", "--", url]
+      : [...baseArgs, "--", url];
 
   const primaryTimeoutMs =
     capability.id === "youtube"
-      ? Math.max(10_000, Math.min(20_000, Math.floor(totalBudgetMs * 0.6)))
+      ? Math.max(18_000, Math.min(28_000, Math.floor(totalBudgetMs * 0.6)))
       : totalBudgetMs;
 
   let parsed: YtDlpInfoJson | null = null;
@@ -621,6 +640,10 @@ export async function inspectWithYtDlp(
     .replace(/[\u2018\u2019]/g, "'");
 
   // Never retry immediately on RATE_LIMITED / bot challenges — fail fast cleanly so cooldown applies.
+  // Allow fast android_vr fallback on EXTRACTION_TIMEOUT so slow server CPUs still return playable streams.
+  const isPrimaryTimeout =
+    primaryError instanceof AppError && primaryError.code === "EXTRACTION_TIMEOUT";
+
   const shouldRetryYoutubeFallback =
     capability.id === "youtube" &&
     !signal?.aborted &&
@@ -628,7 +651,8 @@ export async function inspectWithYtDlp(
       ? !hasPlayableYtDlpFormats(parsed)
       : primaryError instanceof AppError &&
         primaryError.code !== "RATE_LIMITED" &&
-        (primaryError.code === "EXTRACTION_FAILED" ||
+        (isPrimaryTimeout ||
+          primaryError.code === "EXTRACTION_FAILED" ||
           primaryError.code === "PROCESSING_FAILED" ||
           primaryError.code === "ACCESS_RESTRICTED" ||
           (primaryError.code === "VIDEO_UNAVAILABLE" &&
@@ -637,7 +661,12 @@ export async function inspectWithYtDlp(
   if (shouldRetryYoutubeFallback) {
     const remainingMs = totalBudgetMs - (Date.now() - startedAt);
     const fallbackTimeoutMs = Math.max(12_000, remainingMs);
-    onStage?.("retrying_fallback", "Retrying with alternate player client");
+    onStage?.(
+      "retrying_fallback",
+      isPrimaryTimeout
+        ? "Retrying with faster extraction client"
+        : "Retrying with alternate player client"
+    );
     logger.info("Retrying YouTube inspection with fallback player clients", {
       stage: "ytdlp_youtube_fallback",
       provider: capability.id,
@@ -647,15 +676,23 @@ export async function inspectWithYtDlp(
     // Jittered pause before fallback retry to avoid bursting YouTube
     await sleepWithAbort(350 + Math.round(Math.random() * 300), signal);
 
-    const fallbackArgs = [
-      ...baseArgs,
-      "--remote-components",
-      "ejs:github",
-      "--extractor-args",
-      "youtube:player_client=android_vr,tv_simply,default",
-      "--",
-      url,
-    ];
+    const fallbackArgs = isPrimaryTimeout
+      ? [
+          ...baseArgs,
+          "--extractor-args",
+          "youtube:player_client=android_vr,tv_simply",
+          "--",
+          url,
+        ]
+      : [
+          ...baseArgs,
+          "--remote-components",
+          "ejs:github",
+          "--extractor-args",
+          "youtube:player_client=android_vr,tv_simply,default",
+          "--",
+          url,
+        ];
     try {
       const fallbackParsed = await runYtDlpInspectOnce(
         fallbackArgs,

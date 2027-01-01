@@ -32,7 +32,7 @@ const PROVIDER_POLICIES: Record<ProviderId, ProviderPolicy> = {
     maxConcurrent: 1,
     minIntervalMs: 1500,
     maxQueueSize: 15,
-    conservativeMs: 11_000,
+    conservativeMs: 15_000,
     cooldownEnabled: true,
     cooldownBaseMs: 30_000,
     cooldownMaxMs: 300_000,
